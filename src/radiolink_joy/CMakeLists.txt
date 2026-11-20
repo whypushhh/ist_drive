@@ -14,5 +14,6 @@ target_compile_features(radiolink_joy_node PRIVATE cxx_std_17)
 target_include_directories(radiolink_joy_node PRIVATE include)
 ament_target_dependencies(radiolink_joy_node rclcpp geometry_msgs std_msgs)
 install(TARGETS radiolink_joy_node DESTINATION lib/${PROJECT_NAME})
+install(DIRECTORY launch config DESTINATION share/${PROJECT_NAME})
 
 ament_package()

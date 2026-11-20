@@ -2,11 +2,10 @@
 <package format="3">
   <name>ist_drive_bringup</name>
   <version>0.1.0</version>
-  <description>Launch and configuration for the IST mobile base.</description>
+  <description>Combined launch for the IST mobile base.</description>
   <maintainer email="ist@localhost.localdomain">IST Robotics</maintainer>
   <license>Proprietary</license>
   <buildtool_depend>ament_cmake</buildtool_depend>
-  <exec_depend>ament_index_python</exec_depend>
   <exec_depend>launch</exec_depend>
   <exec_depend>launch_ros</exec_depend>
   <exec_depend>ros2launch</exec_depend>

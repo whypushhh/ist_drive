@@ -16,6 +16,7 @@ target_compile_features(mobile_rs485_node PRIVATE cxx_std_17)
 target_include_directories(mobile_rs485_node PRIVATE include)
 ament_target_dependencies(mobile_rs485_node rclcpp geometry_msgs std_msgs)
 install(TARGETS mobile_rs485_node DESTINATION lib/${PROJECT_NAME})
+install(DIRECTORY launch config DESTINATION share/${PROJECT_NAME})
 
 install(FILES LICENSE DESTINATION share/${PROJECT_NAME})
 

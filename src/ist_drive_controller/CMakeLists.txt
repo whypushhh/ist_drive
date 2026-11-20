@@ -12,5 +12,6 @@ add_executable(drive_controller
 target_compile_features(drive_controller PRIVATE cxx_std_17)
 ament_target_dependencies(drive_controller rclcpp geometry_msgs std_msgs)
 install(TARGETS drive_controller DESTINATION lib/${PROJECT_NAME})
+install(DIRECTORY launch config DESTINATION share/${PROJECT_NAME})
 
 ament_package()
