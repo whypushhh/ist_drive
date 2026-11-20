@@ -1,34 +1,66 @@
 #!/usr/bin/env bash
 set -euo pipefail
+
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
-mode="${1:-joy-test}"
+workspace=/home/ist/ist_drive
+mode="${1:-}"
+motor="${ENABLE_MOTOR:-false}"
+
+if [[ -z "$mode" ]]; then
+    # Release branches and detached release tags use the unattended launch.
+    branch="$(git -C "$root" symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
+    case "$branch" in
+        main|release|release[-_/]*) mode=release ;;
+        '') if git -C "$root" describe --tags --exact-match HEAD >/dev/null 2>&1; then
+                mode=release
+            else
+                mode=develop
+            fi ;;
+        *) mode=develop ;;
+    esac
+fi
+
 case "$mode" in
-    joy-test|drive) ;;
-    *) echo 'Usage: ./run.sh [joy-test|drive]' >&2; exit 2 ;;
+    develop|release) ;;
+    joy-test) mode=release; motor=false ;;  # Existing receiver-only command
+    drive) mode=release; motor=true ;;
+    *) echo 'Usage: ./run.sh [develop|release]' >&2; exit 2 ;;
 esac
-if [[ "$#" -gt 1 ]]; then echo 'Usage: ./run.sh [joy-test|drive]' >&2; exit 2; fi
+if [[ $# -gt 1 ]]; then echo 'Usage: ./run.sh [develop|release]' >&2; exit 2; fi
+if [[ "$motor" != true && "$motor" != false ]]; then
+    echo 'ENABLE_MOTOR must be true or false.' >&2
+    exit 2
+fi
 
 if docker container inspect ist_drive >/dev/null 2>&1; then
-    echo 'ist_drive already exists. Use docker start ist_drive to reuse its settings.' >&2
-    echo 'To change settings: docker stop ist_drive && docker rm ist_drive, then run this script again.' >&2
+    echo 'Container ist_drive already exists. Reuse it with docker start (develop: docker start -ai).' >&2
+    echo 'To use a different image or mode, stop and remove that container before running this script.' >&2
     exit 1
 fi
 
-# Use host group IDs, including dialout when adapters are plugged in after startup.
-groups=()
-if line="$(getent group dialout)"; then
-    IFS=: read -r _ _ dialout_gid _ <<< "$line"
-    groups+=(--group-add "$dialout_gid")
-fi
-for dev in /dev/ttyUSB* /dev/ttyACM* "${SBUS_PORT:-}" "${MOTOR_PORT:-}"; do
-    if [[ -c "$dev" ]]; then groups+=(--group-add "$(stat -Lc %g "$dev")"); fi
+args=(--name ist_drive --hostname "$(hostname)" --privileged --network host --ipc host
+      --workdir "$workspace" --volume "$root:$workspace" --volume /dev:/dev
+      --env "ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-28}" --env "SBUS_PORT=${SBUS_PORT:-}"
+      --env "MOTOR_PORT=${MOTOR_PORT:-}" --env "ENABLE_MOTOR=$motor")
+for dir in /etc/udev/rules.d /run/lock; do
+    if [[ -d "$dir" ]]; then args+=(--volume "$dir:$dir"); fi
 done
 
-args=(--detach --name ist_drive --hostname "$(hostname)" --restart unless-stopped
-      --privileged --network host --ipc host --user "${SUDO_UID:-$(id -u)}:${SUDO_GID:-$(id -g)}"
-      --volume /dev:/dev --volume "$root:/home/ist/ist_drive"
-      --env "ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-7}" --env "SBUS_PORT=${SBUS_PORT:-}"
-      --env "MOTOR_PORT=${MOTOR_PORT:-}")
-if [[ -d /etc/udev/rules.d ]]; then args+=(--volume /etc/udev/rules.d:/etc/udev/rules.d); fi
-docker run "${args[@]}" "${groups[@]}" ist_drive:humble "$mode"
-echo "Started ist_drive ($mode). Follow the build and launch with: docker logs -f ist_drive"
+# Match host GIDs even when devices appear after the container has started.
+for group in dialout plugdev gpio; do
+    if entry="$(getent group "$group")"; then
+        IFS=: read -r _ _ gid _ <<< "$entry"
+        args+=(--group-add "$gid")
+    fi
+done
+for dev in /dev/ttyUSB* /dev/ttyACM* "${SBUS_PORT:-}" "${MOTOR_PORT:-}"; do
+    if [[ -c "$dev" ]]; then args+=(--group-add "$(stat -Lc %g "$dev")"); fi
+done
+
+if [[ "$mode" == develop ]]; then
+    exec docker run -it "${args[@]}" ist_drive:humble
+fi
+
+docker run -d --restart unless-stopped "${args[@]}" \
+    --entrypoint "$workspace/entrypoint.sh" ist_drive:humble
+echo "Started ist_drive (release, enable_motor=$motor). Follow with: docker logs -f ist_drive"
