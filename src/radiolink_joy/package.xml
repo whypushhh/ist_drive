@@ -1,0 +1,13 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>radiolink_joy</name>
+  <version>0.1.0</version>
+  <description>RadioLink T8FB BT and R8EF SBUS receiver.</description>
+  <maintainer email="ist@localhost.localdomain">IST Robotics</maintainer>
+  <license>Proprietary</license>
+  <buildtool_depend>ament_cmake</buildtool_depend>
+  <depend>rclcpp</depend>
+  <depend>geometry_msgs</depend>
+  <depend>std_msgs</depend>
+  <export><build_type>ament_cmake</build_type></export>
+</package>

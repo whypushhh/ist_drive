@@ -1,0 +1,20 @@
+/**/radiolink_joy:
+  ros__parameters:
+    port: /dev/ttyUSB0  # 수신기만 연결한 첫 시험용. 두 어댑터 사용 시 by-id 또는 by-path 지정.
+    # T8FB BT Mode 2, CH1~CH8 기준
+    forward_channel: 2
+    turn_channel: 4
+    swb_channel: 5
+    swa_channel: 7
+    vrb_channel: 6
+    raw_min: 172
+    raw_center: 992
+    raw_max: 1811
+    invert_forward: false  # 오른쪽 스틱을 앞으로 밀 때 linear.x가 양수인지 확인
+    invert_turn: true      # 왼쪽 스틱을 왼쪽으로 밀 때 angular.z가 양수인지 확인
+    swb_up_is_low: true    # 위 joy, 가운데 stop, 아래 navigation
+    swa_up_is_low: true    # 위 true, 아래 false
+    invert_vrb: false
+    deadzone: 0.05
+    max_linear_mps: 0.5
+    max_angular_radps: 1.0

@@ -1,0 +1,21 @@
+/**/mobile_rs485:
+  ros__parameters:
+    port: /dev/ttyRS485
+    baud: 115200
+    # 아래 차체·드라이버 값은 초기 참고값. 실물 사양과 설치 방향을 확인 후 사용.
+    motor_addresses: [1, 2, 3, 4]  # 앞왼쪽, 앞오른쪽, 뒤왼쪽, 뒤오른쪽
+    reverse_install: [false, true, false, true]
+    track_width: 0.83  # 좌우 바퀴 중심 간격 [m]
+    wheel_radius: 0.1015  # [m]
+    gear_ratio: 20
+    pole_pairs: 4
+    max_motor_rpm: 4500
+    current_limit_a: 0.0  # 0이면 드라이버에 설정된 전류 제한 유지
+    accel_time_ms: 200
+    decel_time_ms: 200
+    profile_accel_rpm_s: 150.0
+    profile_decel_rpm_s: 300.0
+    profile_stop_decel_rpm_s: 150.0
+    stop_confirm_ms: 40
+    feedback_period_ms: 200
+    cmd_timeout_ms: 1000

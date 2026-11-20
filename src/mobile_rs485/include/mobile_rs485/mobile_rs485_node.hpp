@@ -1,0 +1,137 @@
+#pragma once
+
+#include <rclcpp/rclcpp.hpp>
+#include <geometry_msgs/msg/twist.hpp>
+#include <std_msgs/msg/float32_multi_array.hpp>
+#include <std_msgs/msg/string.hpp>
+
+#include "mobile_rs485/rs485_serial.hpp"
+#include "mobile_rs485/modbus_rtu.hpp"
+
+#include <array>
+#include <mutex>
+#include <atomic>
+#include <chrono>
+
+namespace mobile_rs485 {
+
+class MobileRS485Node : public rclcpp::Node {
+public:
+    MobileRS485Node();
+    ~MobileRS485Node();
+
+private:
+    // --- 파라미터 ---
+    std::string port_;
+    int baud_;
+    // 슬레이브 주소: [FL=1, FR=2, RL=3, RR=4]
+    std::array<uint8_t, 4> slave_addrs_;
+    // 물리적 설치 반전 여부: true면 +RPM이 CCW, false면 +RPM이 CW
+    std::array<bool, 4> reverse_install_;
+    int gear_ratio_;          // 감속비 (모터 RPM / 감속비 = 휠 RPM)
+    double wheel_radius_;      // 휠 반지름 [m]
+    double track_width_;      // 좌우 바퀴 중심 간격 [m]
+    double current_limit_a_;
+    int max_motor_rpm_;       // 모터 최대 RPM (감속 전)
+    int stop_confirm_ms_;     // Minimum zero-input duration; normal brake also waits for the command ramp.
+    int cmd_timeout_ms_;      // cmd_vel watchdog 타임아웃 [ms]
+    int accel_time_ms_;       // BL40R 가속 시간 설정값 [ms]
+    int decel_time_ms_;       // BL40R 감속 시간 설정값 [ms]
+    int pole_pairs_;          // 모터 극대수
+    int feedback_period_ms_;  // 피드백 읽기 주기 [ms]
+    double profile_accel_rpm_s_; // Wheel target magnitude increase [RPM/s].
+    double profile_decel_rpm_s_; // Magnitude decrease; both rates zero select native-only.
+    double profile_stop_decel_rpm_s_; // Ordinary zero-input stop, including native-only running mode.
+
+    // --- 시리얼 포트 ---
+    RS485Serial serial_;
+    std::mutex serial_mutex_;
+
+    // --- 상태 ---
+    // target_wheel_rpms_: cmd_vel 콜백에서 갱신, send_commands에서 읽기
+    std::array<float, 4> target_wheel_rpms_{};
+    bool stop_requested_{true};  // All active Twist components are exactly zero.
+    // feedback_wheel_rpms_: publish_feedback에서 갱신, rpm_array 토픽 퍼블리시용
+    std::array<float, 4> feedback_wheel_rpms_{};
+    bool have_feedback_{false};
+    // 마지막으로 전송한 direction 값 (방향전환 감지 + 피드백 부호 계산에 사용)
+    std::array<uint16_t, 4> last_direction_{};
+    std::array<bool, 4> direction_unconfirmed_{};
+    // Elapsed time must not follow NTP/system clock changes.
+    rclcpp::Clock steady_clock_{RCL_STEADY_TIME};
+    rclcpp::Time last_cmd_vel_time_;
+    std::atomic<bool> cmd_watchdog_expired_{false};
+    std::mutex state_mutex_;
+    std::atomic<bool> stopped_{false};
+
+    // 알람 확인 주기 카운터 (2사이클마다 = 200ms at 10Hz)
+    int alarm_check_cycle_{0};
+    // 모터 알람(과전류/과온도 등) 발생 시 급브레이크 유지 — 치명적 고장으로 간주하여
+    // SW로 자동 해제하지 않음 (재부팅/점검 전까지 래치)
+    std::atomic<bool> motor_alarm_active_{false};
+
+    // RS485 통신 끊김 감지
+    // feedback_period_ms_(최소 150ms) × RS485_FAIL_THRESHOLD(10) = 1500ms 이상 무응답 시 단선 판정
+    std::atomic<bool> rs485_failed_{false};
+    int rs485_consec_fail_{0};
+    static constexpr int RS485_FAIL_THRESHOLD = 10;
+
+    // Signed target profile is open loop; BL40 retains its internal speed loop.
+    using SteadyTime = std::chrono::steady_clock::time_point;
+    std::array<uint16_t, 4> last_speed_{};
+    bool speed_batch_unconfirmed_{false};
+    std::array<float, 4> profiled_wheel_rpms_{};
+    SteadyTime profile_time_{};
+    std::array<SteadyTime, 4> last_write_time_{};
+    SteadyTime last_request_{}, last_speed_batch_{}, read_ready_{};
+    SteadyTime zero_command_since_{};  // Protected by state_mutex_.
+    SteadyTime feedback_time_{}, next_feedback_{};
+    std::array<float, 4> expected_motion_rpm_{};
+    std::array<SteadyTime, 4> motion_missing_since_{};
+    uint64_t transactions_{0}, transaction_failures_{0};
+
+    // --- ROS 인터페이스 ---
+    rclcpp::CallbackGroup::SharedPtr input_group_;
+    rclcpp::TimerBase::SharedPtr cmd_timer_;
+    rclcpp::Subscription<geometry_msgs::msg::Twist>::SharedPtr sub_cmd_vel_;
+    rclcpp::Publisher<std_msgs::msg::Float32MultiArray>::SharedPtr pub_rpm_array_;
+    rclcpp::Publisher<std_msgs::msg::String>::SharedPtr pub_motor_info_;
+
+    // --- 내부 메서드 ---
+    void load_parameters();
+    bool init_motors();
+    void cmd_vel_callback(const geometry_msgs::msg::Twist::SharedPtr msg);
+    // 목표 갱신 루프 (20ms timer): direction 변경 후 전체 speed batch, 동일 값은 500ms 갱신
+    void bus_tick();
+    void send_commands();
+    bool brake_for_latest_stop();
+    // 피드백 읽기 루프: 읽기 실패 시 직전 값 유지 및 실패 카운터 증가
+    void publish_feedback();
+
+    // 4개 모터 피드백 카운트를 한 주기 기준으로 읽어 휠 RPM으로 환산
+    bool read_motor_rpms(std::array<float, 4>& wheel_rpms_out);
+
+    // 오류/워치독/종료 시 모든 모터 즉시 정지·브레이크
+    void stop_all_motors();
+
+    bool write_direction(size_t wheel, uint16_t direction, int request_interval_ms = 12);
+    bool transact(uint8_t addr, uint16_t reg, uint16_t& val, bool write, int timeout_ms,
+                  int request_interval_ms = 12);
+
+    // 휠 RPM + 설치 방향 -> Modbus direction 값
+    uint16_t compute_direction(float wheel_rpm, bool is_reverse_install);
+
+    // last_direction + reverse_install → 휠 RPM 부호 결정
+    float direction_to_feedback_sign(uint16_t direction, bool is_reverse_install);
+
+    // RS485 통신 끊김 처리: 오류를 발행하고 재시작까지 주행 차단
+    void handle_rs485_failure(const std::string& reason = "RS485 통신 끊김");
+
+    // 초기화용: 응답 확인 포함 (느린 경로)
+    bool modbus_write(uint8_t addr, uint16_t reg, uint16_t val);
+    // 속도/방향 명령용: 정확한 register/value echo 확인 (30ms timeout)
+    bool modbus_write_fast(uint8_t addr, uint16_t reg, uint16_t val, int request_interval_ms = 12);
+    bool modbus_read(uint8_t addr, uint16_t reg, uint16_t& val);
+};
+
+} // namespace mobile_rs485
