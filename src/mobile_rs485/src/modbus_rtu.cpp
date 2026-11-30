@@ -55,19 +55,6 @@ std::vector<uint8_t> make_read_frame(uint8_t slave_addr, uint16_t reg)
     return frame;
 }
 
-// 쓰기 응답 파싱: 정상 응답은 요청 프레임과 동일한 8바이트 에코
-bool parse_write_response(const uint8_t* buf, size_t len, uint8_t expected_addr)
-{
-    if (len < 8) return false;
-    if (buf[0] != expected_addr) return false;
-    if (buf[1] != 0x06) return false;
-
-    // CRC 검증
-    uint16_t crc_calc = crc16_modbus(buf, 6);
-    uint16_t crc_recv = static_cast<uint16_t>(buf[6]) | (static_cast<uint16_t>(buf[7]) << 8);
-    return crc_calc == crc_recv;
-}
-
 // 읽기 응답 파싱: [slave_addr, 0x03, 0x02, val_hi, val_lo, crc_lo, crc_hi]
 bool parse_read_response(const uint8_t* buf, size_t len, uint8_t expected_addr, uint16_t& val)
 {

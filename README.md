@@ -33,3 +33,149 @@ ros2 launch ist_drive_bringup drive.launch.py sbus_port:=/dev/ttyJoy
 ```
 
 모터까지 함께 실행할 때는 `enable_motor:=true`를 추가합니다. 모드 컨트롤러 설정은 `src/ist_drive_controller/config/controller.yaml`, 모터 설정은 `src/mobile_rs485/config/motor.yaml`에서 관리합니다.
+
+### RadioLink 발행과 수신 감시
+
+모드는 기존과 동일하게 SWB 위=`joy`, 가운데=`stop`, 아래=`navigation`입니다. `rest_api` 모드는 사용하지 않습니다. SWA는 별도의 `std_msgs/Bool` 토픽 `joy/swa`로 발행하며, 현재 이 저장소에는 이를 받아 장치를 제어하는 구독자는 없습니다.
+
+`joy/requested_mode`와 `joy/swa`는 최초 상태와 값이 바뀔 때만 발행합니다. 두 토픽은 reliable/transient-local(depth=1)이므로, 늦게 접속한 구독자는 transient-local QoS로 현재 상태를 받을 수 있습니다.
+
+```bash
+ros2 topic echo /ist_robotics/joy/requested_mode --qos-durability transient_local
+ros2 topic echo /ist_robotics/joy/swa --qos-durability transient_local
+```
+
+`joy/channels`, `joy/cmd_vel`, `joy/heartbeat`는 새 SBUS 프레임을 처리할 때마다 발행합니다. 모드 메시지는 생존 확인에 사용하지 않습니다. 수신기는 유효 프레임이 `signal_timeout_ms`(기본 250ms) 동안 없거나 failsafe/frame-lost를 감지하면 모드를 `stop`, SWA를 `false`로 바꾸고 0속도를 발행합니다. 컨트롤러는 별도로 `joy/heartbeat`가 `radio_timeout_ms`(기본 250ms) 동안 끊기면 수동·자율주행 모두 정지합니다. 수신기와 컨트롤러는 함께 업데이트해야 합니다.
+
+이 구성은 상태 토픽의 반복 발행을 줄이면서, 스틱을 같은 위치에 유지할 때도 속도 입력의 유효 시간을 갱신합니다. 수신기는 5ms마다 읽고 같은 읽기에 여러 프레임이 있으면 최신 값으로 합칩니다. 모터로 가는 최종 `cmd_vel`은 컨트롤러에서 50Hz로 발행합니다(모드 전환 시 0속도 즉시 발행 포함). 따라서 수신기에 별도 고정 주기 재발행 타이머를 추가하지 않습니다. 속도 명령은 volatile/depth=1로 새 구독자에게 이전 명령을 재전달하지 않습니다. SWA를 장치 제어에 연결할 때는 저장된 Bool만으로 작동하지 말고 heartbeat 타임아웃도 검사해야 수신기 프로세스 종료를 감지할 수 있습니다.
+
+### BL80R 적용과 Farmily 제어 방식
+
+상위 가감속 프로파일은 `rdv_farmily/develop_merge_uv_joystick_button`의 `7ee23a4e4256143b6b9c4abb59b52fc0dd32d965`를 기준으로 합니다. 차동구동과 상대 토픽 구조를 유지하며, MCU heartbeat는 사용하지 않습니다. 하위 통신은 제공된 **BL80R English user manual.pdf** 2~8쪽을 기준으로 교체했습니다. 이 패키지는 이제 BL80R용이며 BL40R에 연결하면 안 됩니다.
+
+설정 없이 노드만 실행하면 Farmily처럼 가속 한도는 125 wheel RPM/s이고, 감속 한도는 지정하지 않았을 때 가속 한도 값을 사용합니다. 예를 들어 가속만 180으로 지정하면 감속도 180입니다. launch에서는 motor.yaml의 150/300/150(가속/감속/일반 정지 감속)을 사용합니다. 이 값은 소프트웨어의 휠 RPM 변화율이며, BL80R 내부 가감속 시간 200/200ms와 별개의 설정입니다.
+
+| 항목 | BL80R 적용 |
+|---|---|
+| 통신 | Modbus RTU 8N1, CRC low byte first, 03/06 기능. 운전 기본 19200bps, 출고 9600bps, 코드 지원 9600/19200 |
+| 주소 | SW1~SW3 DIP로 1~7 설정. down=1, SW1이 최하위 비트. 0은 방송 주소라 운전에 사용하지 않음 |
+| 운전/정지 | 0x0000: 0=정회전, 1=역회전, 2=정지. **3은 알람 해제이므로 전송하지 않음** |
+| 정지 모드 | 0x0005=1(브레이크 정지)로 초기화하고 읽어 확인. 매뉴얼 읽기/쓰기 표에서 값 0의 설명이 달라 사용하지 않음 |
+| 속도 | 0x0001, 문서 범위 50~최고 RPM. 50 미만은 STOP 처리하며 SPEED=0이나 1~49는 쓰지 않음 |
+| 최고속도 | 0x000F를 매뉴얼 출고값인 3000 motor RPM으로 설정·읽기 검증. 노드/YAML 기본값 모두 3000이며 실제 모터 정격도 확인 필요 |
+| 반전 | Farmily의 소프트웨어 감속/0 교차/가속을 유지하고 0x0014=1(즉시 반전) 설정. 새 속도를 먼저 쓰고 RUN/방향 명령 적용 |
+| 저속 차이 | 모터축 50rpm 미만은 정지 구간. 매뉴얼 1쪽의 적용 속도 최소값은 100rpm이며 실제 저속 한계는 모터에 의존. BL40R과 저속·정지 말단 움직임이 같다고 보장하지 않음 |
+| 피드백 | 0x0009. 0x0015=10(감속비 1.0)으로 설정하여 모터축 RPM을 읽고 소프트웨어에서 gear_ratio로 한 번만 나눔 |
+| 전류 제한 | 통신 레지스터 없음. P-sv로 4~21.5A 설정, 설명상 오차 약 ±10%. 모터 허용 전류에 맞춰 수동 설정. current_limit_a 지정 시 실행 거부 |
+| 가감속/극대수 | 0x0003/4는 0~10000ms, 극대수는 1~15. 초기 정지 피드백 확인 후 설정·읽기 검증. ACC/DEC 가변저항을 먼저 반시계 방향으로 0에 놓아야 통신 설정 적용 |
+| 알람 | 운전 시작 전 4대의 0x0012 응답과 알람 없음 확인. 한 대라도 알람/무응답이면 시작 차단. 운전 중 원시 코드 조회와 고장 상태 유지. LED 점멸 횟수를 레지스터 코드로 추정하지 않음 |
+| 고장 처리 | 외부 BRK 요청을 먼저 발행하고 모든 바퀴에 STOP 시도. 실패한 정지 명령은 재시도. 고장 중 ServoControl 활성화 거부 |
+| EEPROM | 현재 값을 읽고 다를 때만 변경. 운전 중 가감속·극대수·운전 설정을 바꾸지 않음 |
+
+RS485 속도 설정값이 STOP 후에도 남을 수 있어, BL80R에서는 RUN 이전에 새 속도를 씁니다. BL40R의 DIR 먼저/SPEED 나중 순서를 그대로 적용하지 않습니다. 요청 간격 12ms·동일 드라이버 쓰기 후 40ms·피드백 유예 150ms는 기존 코드의 보수적인 호스트 설정을 유지한 것으로, BL80R 매뉴얼이 명시한 최소 지연값은 아닙니다. 응답 timeout은 저속 통신에 맞춰 기본 100ms입니다.
+
+초기화에서 설정·정지 확인을 마친 뒤 펌웨어 버전 0x0022를 각 드라이버에서 한 번 읽어 로그와 `motor/info`에 `startup addr=1 firmware_raw=...` 형식으로 기록합니다. 버전 인코딩은 매뉴얼에 없어 읽은 정수 그대로 표시합니다. 버전 조회 실패는 경고로 남기고, 마지막으로 4대 알람을 확인한 뒤에만 주행 입력을 받습니다. 매뉴얼상 STOP도 알람을 리셋할 수 있으므로 이 검사는 초기 정지 이후의 현재 알람을 확인하며 기동 전 알람 이력 보존을 보장하지는 않습니다.
+
+전압 0x000B와 온도 0x000C는 각 드라이버에서 **각각 약 5초마다** 읽습니다. 총 8건을 625ms마다 한 건씩 나눠 전송하며, 첫 값들도 운전 노드 시작 후 첫 5초에 걸쳐 도착합니다. 전압·온도가 같은 시점에 측정되는 것은 아니고, 통신 대기·OS 지연으로 주기가 늘어날 수 있습니다. 별도 진단 타이머도 제어/서비스와 같은 callback group을 사용해 RS485 요청을 직렬 처리하고, 한 번의 callback에서는 한 레지스터만 읽습니다.
+
+두 값은 매뉴얼의 0.1V/0.1°C 단위를 변환하여 기존 `/ist_robotics/motor/info`에 `diagnostic addr=1 voltage_v=48.1`, `diagnostic addr=1 temperature_c=30.1`처럼 발행합니다. 조회 실패는 `unavailable`로 표시하며 직전 값을 새 측정값처럼 재발행하지 않습니다. 이 느린 진단 조회는 드라이버 자체 보호나 기존 RPM·알람 감시를 대체하지 않습니다.
+
+운전 상태·목표 RPM·스톨 보호 시간 조회는 추가하지 않았고, PID와 스톨 보호 설정도 변경하지 않습니다. ACC/DEC 노브는 0으로 놓고 통신으로 설정하는 가속/감속 200/200ms를 사용합니다.
+
+```bash
+ros2 topic echo /ist_robotics/motor/info
+```
+
+### 19200 통신 주기와 정지 응답
+
+BL80R의 8N1과 요청/응답 길이로 계산한 순수 전송 시간입니다. 프레임 간격·드라이버 처리·USB·ROS 대기는 포함하지 않습니다.
+
+| 작업 | BL40R 115200 | BL80R 19200 |
+|---|---:|---:|
+| 레지스터 쓰기 1회, 8+8바이트 | 1.39ms | 8.33ms |
+| RPM 읽기 1회, 8+7바이트 | 1.30ms | 7.81ms |
+| 4대 속도 쓰기 또는 STOP 4회 | 5.56ms | 33.33ms |
+
+19200은 속도 쓰기만으로도 4대에 20ms(50Hz)마다 전달할 수 없습니다. Farmily 원본도 요청 간격 12ms, 같은 드라이버 쓰기 후 40ms 대기가 있어 115200에서 실제 4대 갱신이 50Hz였던 것은 아닙니다. 컨트롤러의 `cmd_vel` 50Hz와 모터에 전달되는 주기를 구분해야 합니다.
+
+출발/반전 시 **4대 SPEED → 변경된 DIR** 순서로 보내 같은 드라이버의 40ms 대기를 다른 드라이버 작업과 겹칩니다. 피드백/알람은 bus callback당 최대 한 건씩 읽습니다. RPM은 4대 수집 후 발행하므로 목표 `feedback_period_ms: 200`보다 늦어질 수 있으며 동시 샘플도 아닙니다. 알람은 약 500ms 간격으로 한 주소씩 순환합니다.
+
+통신 callback이 20ms를 넘을 때 항상 실행 대기 중인 타이머가 ServoControl 처리를 밀어내는 현상을 수정했습니다. 통신 작업이 끝난 뒤 타이머를 20ms 후로 다시 예약하여 서비스 처리 시간을 확보합니다. 반복적인 정상 STOP/enable은 구동 중 피드백 유예 고장으로 오인하지 않도록, 4대 STOP ACK가 모두 확인되면 감시 구간을 새로 시작합니다.
+
+Linux PTY에서 19200의 요청+응답 전송 시간과 **가정한 드라이버 응답 대기 2ms**를 넣어 측정한 예입니다. 아래 표는 통신 스케줄 개선 당시의 비교이며 BL40R 실물 측정값은 아닙니다. 2m/s 부하 비교 시험에서는 당시와 같은 최고속도 4500RPM을 명시적으로 지정하며, 실제 운전 기본값은 3000RPM입니다.
+
+| 측정 항목 | 수정 전 | 수정 후 예 |
+|---|---:|---:|
+| 시작 cmd_vel → 4대 RUN ACK | 약 338ms | 약 175~181ms |
+| 가감속 중 같은 모터의 속도 갱신 간격 | 중앙값 109ms, 최대 297ms | 중앙값 109~117ms, 최대 166ms |
+| ServoControl 전체 비활성화 응답 | 약 1139~1199ms | 약 73~162ms |
+| 2m/s 목표에서 0 명령 → 4대 STOP ACK | 약 1847ms | 약 1581~1619ms |
+
+RPM 응답 한 건을 의도적으로 누락시키고 그 timeout 도중 ServoControl 정지를 요청한 별도 시험에서는 약 266ms였습니다. 무응답 상황에는 정상 응답 수치를 적용할 수 없습니다.
+
+전압·온도 5초 분산 조회를 추가한 뒤 같은 모의 조건에서는 출발 약 167ms, 속도 갱신 중앙값 약 122ms/최대 175ms, ServoControl 정지 응답 약 75~169ms였습니다. RPM 응답 누락 중 정지 요청은 약 274ms였습니다. 진단 조회도 통신 시간을 사용하므로 지연이 전혀 없다는 의미는 아니며, 실물 USB 어댑터·드라이버의 응답 시간과 물리적 제동 시간은 별도로 확인해야 합니다.
+
+마지막 행은 정지 감속 150 wheel RPM/s, 휠 반지름 0.1015m의 소프트웨어 감속을 포함합니다. 2m/s는 시뮬레이션의 부하 조건이며 초기 실물 시험 속도 권장이 아닙니다. 조이스틱 중립/`stop`의 일반 0속도 명령은 이 감속을 따르고, ServoControl false는 감속 프로파일을 건너뛰고 STOP을 보냅니다. 모두 ACK 시간이며 축이 실제로 멈추는 시간은 모터·하중·브레이크에 따라 다릅니다.
+
+응답 timeout 100ms는 매번 기다리는 고정 지연이 아닙니다. 정상 응답은 바로 처리합니다. 무응답일 때는 100ms timeout과 지연 응답을 버리기 위한 100ms 정리 대기가 추가됩니다. 버스가 끊기면 같은 버스로 STOP 전달을 보장할 수 없고, 현재 BRK는 요청 토픽만 있어 물리적 제동 경로도 아직 없습니다. 19200에서 주행 제어를 수행할 수는 있지만 BL40R과 같은 응답성이나 비상 정지 성능을 검증한 상태는 아닙니다. 실물에서는 바퀴를 띄운 저속 시험으로 응답·오류·4대 방향을 확인한 뒤 부하를 올립니다.
+
+### ServoControl과 외부 브레이크 요청
+
+서비스는 `/ist_robotics/cmd/servo_control`, 타입은 `ist_drive_interfaces/srv/ServoControl`입니다. Farmily와 요청/응답 필드는 같으며 ROS 타입 패키지 이름은 다릅니다.
+
+- `node_id`: 0=전체, 1=FL, 2=FR, 3=RL, 4=RR. Modbus 주소를 바꾸더라도 바퀴 순서를 의미합니다.
+- `mode`: false=비활성화/즉시 정지, true=활성화. 활성화 시에도 STOP ACK를 확인하고 과거 속도를 재사용하지 않습니다.
+- 응답: `success`, `message`. 정지 ACK 실패 시 실패 응답과 전체 고장 정지로 처리합니다.
+
+```bash
+ros2 service call /ist_robotics/cmd/servo_control ist_drive_interfaces/srv/ServoControl '{node_id: 0, mode: false}'
+ros2 service call /ist_robotics/cmd/servo_control ist_drive_interfaces/srv/ServoControl '{node_id: 0, mode: true}'
+```
+
+`/ist_robotics/motor/brake`는 reliable/transient-local Bool입니다. **true=브레이크 요청, false=해제 요청**이며 전기적 HIGH/LOW 의미가 아닙니다. 초기화 중·고장·전체 비활성화 시 true, 정상 초기화 완료·정상 활성화 시 false를 발행합니다. 일반 조이스틱 0 명령은 소프트웨어 감속과 RS485 STOP으로 처리합니다. MCU heartbeat와 GPIO 구동 노드는 추가하지 않았습니다.
+
+현재 `external_brake_enabled: false`는 아직 GPIO 배선이 없는 구성이며 0x0007=2(RS485 제어)를 사용합니다. GPIO 하드웨어 연결 후 true로 바꾸면 0x0007=0(단자+RS485, 단자 우선)으로 설정합니다. 이때 F/R 단자도 우선권을 가지므로 실제 배선과 방향 동작을 함께 확인해야 합니다. 기본 `brk_active_level: 0`은 BL80R BRK-GND 연결 시 제동인 NPN 입력에 해당합니다(매뉴얼 2~3쪽). GPIO 전압을 BRK에 직접 연결하는 것으로 가정하지 않으며, 적절한 인터페이스 회로는 별도 작업입니다.
+
+브레이크 토픽만으로 실제 핀은 바뀌지 않습니다. 향후 GPIO 구독자는 모터 노드 종료·프로세스 강제 종료도 감시해야 합니다. 현재 GPIO가 없으므로 RS485 배선 단절 시 소프트웨어 정지 전송의 도달은 보장되지 않습니다. 매뉴얼에는 별도의 통신 watchdog 레지스터가 명시되어 있지 않습니다.
+
+### BL80R 유틸리티
+
+BL80R의 주소는 SW1~SW3 DIP로 설정하고, baud는 0x0006으로 설정합니다. 매뉴얼 5~6쪽의 설정값 중 0=9600, 2=19200만 사용하며 출고값은 9600입니다. 115200이나 주소 변경 레지스터는 명시되어 있지 않습니다. 주소 안내만 하던 `set_motor_address` 실행 파일은 제거했습니다.
+
+이전 버전을 이미 빌드한 작업공간은 colcon이 옛 설치 파일을 자동으로 지우지 않으므로, 남아 있다면 `rm -f install/mobile_rs485/lib/mobile_rs485/set_motor_address`로 해당 산출물만 지웁니다(기본 isolated install 기준).
+
+모터 4대를 정지시키고 모터 노드 등 같은 포트를 사용하는 프로그램을 종료합니다. DIP 주소를 각각 1, 2, 3, 4로 지정하면 4대를 연결한 상태에서 한 번에 설정할 수 있습니다. 개발 컨테이너에서 빌드한 뒤 아래 두 실행 방식 중 하나를 사용합니다.
+
+```bash
+colcon build --symlink-install --packages-up-to mobile_rs485
+source install/local_setup.bash
+ros2 run mobile_rs485 set_motor_baud
+# 위와 동일: ros2 run mobile_rs485 set_motor_baud 19200
+# 포트가 다르면: ros2 run mobile_rs485 set_motor_baud 19200 /dev/ttyUSB0
+```
+
+기본 포트는 `/dev/ttyRS485`, 대상 주소는 1~4, 목표 속도는 19200입니다. 각 주소를 9600에서 먼저 확인하고, 응답이 없으면 19200에서 확인합니다. 이미 목표 속도에서 정상 응답하면 `SKIP`하며 EEPROM에 쓰지 않습니다. 탐색과 목표 속도는 9600·19200만 지원합니다.
+
+변경할 드라이버는 STOP 상태와 0 RPM 피드백을 확인한 뒤 baud 레지스터만 한 번 씁니다. 새 속도에서 다시 읽어야 `VERIFIED`로 처리합니다. 응답이 없는 주소는 실패로 표시하고 나머지 주소를 계속 처리하며, 하나라도 실패하면 전체 성공으로 보고하지 않습니다. RUN·속도·주소 변경이나 알람 해제 명령은 보내지 않습니다.
+
+매뉴얼에는 baud 적용에 재부팅이 필요한지 명시되어 있지 않습니다. 저장값만 바뀌고 기존 baud로 응답하면 `NOT YET VERIFIED`와 종료 코드 3을 출력합니다. 정지 상태에서 전원을 다시 켠 후 같은 명령을 재실행해 확인합니다. 즉시 성공한 경우에도 전원 재인가 후 같은 명령으로 저장 상태를 확인할 수 있습니다. 이미 설정된 드라이버에는 다시 쓰지 않습니다.
+
+노드와 `motor.yaml`의 운전 기본값도 19200으로 맞췄습니다. 먼저 유틸리티에서 4대 모두 19200 응답을 확인하고 운전 노드를 실행합니다. **YAML은 호스트 포트 속도만 설정하며 드라이버의 baud는 변경하지 않습니다.** 출고 상태(9600) 그대로는 기본 운전 설정과 통신되지 않습니다. 종료 코드는 0=4대 모두 검증, 1=실패/불명확, 2=잘못된 인자, 3=전원 재인가 후 검증 필요입니다.
+
+`ros2 run mobile_rs485 test_motor scan /dev/ttyRS485 7`은 지원 속도와 주소를 읽기 전용으로 탐색하는 진단 도구로 유지합니다. 회전 시험은 watchdog과 ServoControl이 있는 모터 노드로 수행합니다.
+
+`custom_baud.cpp`와 비표준 속도 지원은 제거했습니다. `rs485_serial.cpp`는 표준 `termios`로 9600/19200만 처리하며, `termios2`나 별도 확장 설정 코드를 사용하지 않습니다. 115200은 제공된 BL80R 매뉴얼에 드라이버 설정값이 없으므로 지원하지 않습니다. 호스트 포트 속도를 115200으로 바꾸는 것만으로는 드라이버를 그 속도로 설정할 수 없습니다.
+
+### 하드웨어 없이 회귀시험
+
+ROS 2 개발 컨테이너에서 빌드한 뒤 아래 명령을 실행합니다. Python 시험은 가상 시리얼 포트로 SBUS와 모터 응답을 생성하므로 실제 장치를 사용하지 않습니다.
+
+```bash
+source install/local_setup.bash
+g++ -std=c++17 -Wall -Wextra -Werror -I src/ist_drive_controller/src tests/test_drive_selector.cpp -o /tmp/ist-drive-selector-test
+/tmp/ist-drive-selector-test
+g++ -std=c++17 -Wall -Wextra -Werror -I src/mobile_rs485/include tests/test_bl80_protocol.cpp src/mobile_rs485/src/modbus_rtu.cpp src/mobile_rs485/src/rs485_serial.cpp -o /tmp/ist-bl80-protocol-test
+/tmp/ist-bl80-protocol-test
+python3 tests/test_set_motor_baud.py
+python3 tests/test_ros_integration.py
+```

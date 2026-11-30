@@ -1,0 +1,5 @@
+uint8 node_id
+bool mode
+---
+bool success
+string message

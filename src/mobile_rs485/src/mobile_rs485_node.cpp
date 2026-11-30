@@ -7,13 +7,16 @@
 #include <chrono>
 #include <algorithm>
 #include <limits>
+#include <iomanip>
+#include <sstream>
 
 namespace mobile_rs485 {
 namespace {
 
 // Emulate a signed profile-velocity target for drives with separate DIR/SPEED.
 // One interpolation fraction coordinates every wheel, including zero crossings.
-// State represents acknowledged commands, never measured/estimated shaft speed.
+// Profile state is open-loop command state, never measured/estimated shaft speed.
+// BL80R below-minimum targets are STOPped while the profile keeps integrating.
 // Rates are validated by the node: both positive, or both zero for native-only.
 std::array<float, 4> profile_velocity(
     const std::array<float, 4>& current, const std::array<float, 4>& target,
@@ -91,6 +94,10 @@ MobileRS485Node::MobileRS485Node()
     pub_motor_info_ = this->create_publisher<std_msgs::msg::String>(
         "motor/info", qos_reliable);
 
+    pub_motor_brake_ = create_publisher<std_msgs::msg::Bool>(
+        "motor/brake", rclcpp::QoS(1).reliable().transient_local());
+    publish_brake(true);
+
     if (!serial_.open(port_, baud_)) {
         RCLCPP_ERROR(this->get_logger(),
             "RS485 시리얼 포트 열기/잠금 실패: %s (baud=%d)", port_.c_str(), baud_);
@@ -118,17 +125,25 @@ MobileRS485Node::MobileRS485Node()
 
     // init 완료 후 watchdog 타이머 리셋 (init 시간만큼 경과하여 즉시 watchdog 발동 방지)
     last_cmd_vel_time_ = steady_clock_.now();
-    feedback_time_ = std::chrono::steady_clock::now();
-    profile_time_ = feedback_time_;
+    profile_time_ = std::chrono::steady_clock::now();
+    feedback_deadline_ = profile_time_ + std::chrono::milliseconds(1500);
 
     cmd_timer_ = this->create_wall_timer(
         std::chrono::milliseconds(20),
         std::bind(&MobileRS485Node::bus_tick, this));
 
+    srv_servo_control_ = create_service<ist_drive_interfaces::srv::ServoControl>(
+        "cmd/servo_control", std::bind(&MobileRS485Node::server_servo_control, this,
+                                     std::placeholders::_1, std::placeholders::_2));
+    // Same mutually-exclusive group as the bus timer and ServoControl: no
+    // concurrent serial traffic. One read (not an 8-read burst) per 625ms.
+    diagnostic_timer_ = create_wall_timer(std::chrono::milliseconds(625),
+        std::bind(&MobileRS485Node::publish_diagnostic, this));
+    publish_brake(false);
     next_feedback_ = std::chrono::steady_clock::now();
 
     RCLCPP_INFO(this->get_logger(),
-        "노드 시작 완료 (profile accel=%.1f decel=%.1f stop_decel=%.1f wheel RPM/s, timer=50Hz, feedback=%dms)",
+        "노드 시작 완료 (profile accel=%.1f decel=%.1f stop_decel=%.1f wheel RPM/s, bus idle=20ms, feedback target=%dms)",
         profile_accel_rpm_s_, profile_decel_rpm_s_, profile_stop_decel_rpm_s_, feedback_period_ms_);
 }
 
@@ -138,6 +153,7 @@ MobileRS485Node::~MobileRS485Node()
     if (!stopped_.compare_exchange_strong(expected, true)) return;
 
     try {
+        publish_brake(true);
         stop_all_motors();
     } catch (...) {}
 
@@ -147,37 +163,45 @@ MobileRS485Node::~MobileRS485Node()
 void MobileRS485Node::load_parameters()
 {
     port_ = declare_parameter<std::string>("port", "/dev/ttyRS485");
-    baud_ = declare_parameter<int>("baud", 115200);
+    baud_ = declare_parameter<int>("baud", 19200);
     const auto ids = declare_parameter<std::vector<int64_t>>("motor_addresses", {1, 2, 3, 4});
     const auto reverse = declare_parameter<std::vector<bool>>("reverse_install", {false, true, false, true});
     if (ids.size() != 4 || reverse.size() != 4)
         throw std::invalid_argument("motor_addresses and reverse_install require FL, FR, RL, RR");
     for (size_t i = 0; i < ids.size(); ++i) {
-        if (ids[i] < 1 || ids[i] > 247 || std::count(ids.begin(), ids.end(), ids[i]) != 1)
-            throw std::invalid_argument("motor_addresses must be unique Modbus IDs in [1, 247]");
+        if (ids[i] < 1 || ids[i] > 7 || std::count(ids.begin(), ids.end(), ids[i]) != 1)
+            throw std::invalid_argument("motor_addresses must be unique Modbus BL80R DIP-switch IDs in [1, 7]");
         slave_addrs_[i] = static_cast<uint8_t>(ids[i]);
         reverse_install_[i] = reverse[i];
     }
     gear_ratio_ = declare_parameter<int>("gear_ratio", 20);
     wheel_radius_ = declare_parameter<double>("wheel_radius", 0.1015);
     track_width_ = declare_parameter<double>("track_width", 0.83);
-    max_motor_rpm_ = declare_parameter<int>("max_motor_rpm", 4500);
+    max_motor_rpm_ = declare_parameter<int>("max_motor_rpm", 3000);
     pole_pairs_ = declare_parameter<int>("pole_pairs", 4);
-    current_limit_a_ = declare_parameter<double>("current_limit_a", 0.0);
+    // BL80R has no documented current-limit register: reject legacy overrides.
+    if (get_node_parameters_interface()->get_parameter_overrides().count("current_limit_a"))
+        throw std::invalid_argument("BL80R current limit is set by P-sv, not current_limit_a");
+    external_brake_enabled_ = declare_parameter<bool>("external_brake_enabled", false);
+    brk_active_level_ = declare_parameter<int>("brk_active_level", 0);
+    response_timeout_ms_ = declare_parameter<int>("response_timeout_ms", 100);
+    if ((baud_ != 9600 && baud_ != 19200) ||
+        (brk_active_level_ != 0 && brk_active_level_ != 1) ||
+        response_timeout_ms_ < 30 || response_timeout_ms_ > 1000)
+        throw std::invalid_argument("Invalid BL80R baud, BRK level or response timeout");
     accel_time_ms_ = declare_parameter<int>("accel_time_ms", 200);
     decel_time_ms_ = declare_parameter<int>("decel_time_ms", 200);
-    profile_accel_rpm_s_ = declare_parameter<double>("profile_accel_rpm_s", 150.0);
-    profile_decel_rpm_s_ = declare_parameter<double>("profile_decel_rpm_s", 300.0);
+    profile_accel_rpm_s_ = declare_parameter<double>("profile_accel_rpm_s", 125.0);
+    profile_decel_rpm_s_ = declare_parameter<double>("profile_decel_rpm_s", profile_accel_rpm_s_);
     profile_stop_decel_rpm_s_ = declare_parameter<double>("profile_stop_decel_rpm_s", 150.0);
     feedback_period_ms_ = declare_parameter<int>("feedback_period_ms", 200);
     cmd_timeout_ms_ = declare_parameter<int>("cmd_timeout_ms", 1000);
     stop_confirm_ms_ = declare_parameter<int>("stop_confirm_ms", 40);
-    if (!std::isfinite(track_width_) || track_width_ <= 0 || pole_pairs_ < 1 || pole_pairs_ > 65535 ||
-        !std::isfinite(current_limit_a_) || current_limit_a_ < 0 || current_limit_a_ > 65535.0 / 360 ||
+    if (!std::isfinite(track_width_) || track_width_ <= 0 || pole_pairs_ < 1 || pole_pairs_ > 15 ||
         stop_confirm_ms_ < 0 || stop_confirm_ms_ > 200 || feedback_period_ms_ < 150)
-        throw std::invalid_argument("Invalid drive geometry, current, timing or pole pair setting");
-    if (accel_time_ms_ < 1 || accel_time_ms_ > 65535 || decel_time_ms_ < 1 || decel_time_ms_ > 65535)
-        throw std::invalid_argument("accel_time_ms/decel_time_ms must fit a positive 16-bit register");
+        throw std::invalid_argument("Invalid drive geometry, timing or pole pair setting");
+    if (accel_time_ms_ < 0 || accel_time_ms_ > 10000 || decel_time_ms_ < 0 || decel_time_ms_ > 10000)
+        throw std::invalid_argument("accel_time_ms/decel_time_ms must be in BL80R range [0, 10000] ms");
     if (!std::isfinite(profile_accel_rpm_s_) || profile_accel_rpm_s_ < 0.0)
         throw std::invalid_argument("profile_accel_rpm_s must be finite and nonnegative");
     if (!std::isfinite(profile_decel_rpm_s_) || profile_decel_rpm_s_ < 0.0)
@@ -187,7 +211,7 @@ void MobileRS485Node::load_parameters()
     if ((profile_accel_rpm_s_ == 0.0) != (profile_decel_rpm_s_ == 0.0))
         throw std::invalid_argument("profile_accel_rpm_s and profile_decel_rpm_s must both be positive, or both zero for native-only");
     if (gear_ratio_ <= 0 || !std::isfinite(wheel_radius_) || wheel_radius_ <= 0 ||
-        max_motor_rpm_ <= 0 || max_motor_rpm_ > 65535 || cmd_timeout_ms_ <= 0)
+        max_motor_rpm_ < 500 || max_motor_rpm_ > 65535 || cmd_timeout_ms_ <= 0)
         throw std::invalid_argument("Invalid motor geometry, speed limit or watchdog");
     last_direction_.fill(DIR_STOP);
 
@@ -200,68 +224,87 @@ void MobileRS485Node::load_parameters()
 
 bool MobileRS485Node::init_motors()
 {
-    static constexpr const char* names[] = {"FL", "FR", "RL", "RR"};
-    bool all_ok = true;
-
-    for (int i = 0; i < 4; i++) {
-        uint8_t addr = slave_addrs_[i];
-        RCLCPP_INFO(this->get_logger(), "모터 %s (addr=%d) 초기화 중...", names[i], addr);
-
-        auto w = [&](uint16_t reg, uint16_t val, const char* desc) {
-            bool ok = modbus_write(addr, reg, val);
-            if (!ok) {
-                RCLCPP_WARN(this->get_logger(), "  [%s] %s 실패 (addr=%d)", names[i], desc, addr);
-                all_ok = false;
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(150));
-        };
-
-        // RS485 제어 활성화 (BL40R 매뉴얼: 설정 후 150ms 이상 대기)
-        w(REG_RS485_ENABLE, 0x0001, "RS485 제어 활성화");
-
-        // 폐루프(RPM 직접 제어) 모드
-        w(REG_LOOP_MODE,    0x0001, "폐루프 모드");
-
-        // RS485 통신 조속 모드
-        w(REG_SPEED_MODE,   0x0001, "통신 조속 모드");
-
-        // Zero preserves the current limit already set on this drive.
-        if (current_limit_a_ > 0.0)
-            w(REG_CURRENT_LIMIT, static_cast<uint16_t>(std::lround(current_limit_a_ * 360)), "전류 제한");
-
-        // 모터 파라미터
-        w(REG_POLE_PAIRS,   static_cast<uint16_t>(pole_pairs_),      "극대수");
-        w(REG_MAX_SPEED,    static_cast<uint16_t>(max_motor_rpm_),   "최고 속도");
-        w(REG_ACCEL_TIME,   static_cast<uint16_t>(accel_time_ms_),   "가속 시간");
-        w(REG_DECEL_TIME,   static_cast<uint16_t>(decel_time_ms_),   "감속 시간");
-
-        // Read back the actual drive ramp; an echo alone does not verify storage.
-        for (const auto& setting : {std::make_pair(REG_ACCEL_TIME, accel_time_ms_),
-                                    std::make_pair(REG_DECEL_TIME, decel_time_ms_)}) {
-            uint16_t actual = 0;
-            if (!transact(addr, setting.first, actual, false, 100) || actual != setting.second) {
-                RCLCPP_ERROR(get_logger(), "Ramp readback mismatch addr=%u reg=0x%04X expected=%d got=%u",
-                             addr, setting.first, setting.second, actual);
-                all_ok = false;
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    // Stop every drive before touching persistent setup registers (manual p.4).
+    bool stopped = true;
+    for (const auto addr : slave_addrs_) {
+        stopped = modbus_write(addr, REG_DIRECTION, DIR_STOP) && stopped;
+    }
+    if (!stopped) return false;
+    // Actual standstill, not just a STOP echo. The external BRK request is already true.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    bool stationary = false;
+    while (std::chrono::steady_clock::now() < deadline) {
+        stationary = true;
+        for (const auto addr : slave_addrs_) {
+            uint16_t rpm = 0;
+            if (!modbus_read(addr, REG_FEEDBACK_SPEED, rpm) || rpm != 0) stationary = false;
         }
-
-        // 초기 상태: 정지 + SPEED=0
-        w(REG_DIRECTION,    DIR_STOP, "방향=정지");
-        w(REG_SPEED,        0,        "속도=0");
-
-        last_direction_[i] = DIR_STOP;  // 소프트웨어 상태와 하드웨어 동기화
-
-        RCLCPP_INFO(this->get_logger(), "  모터 %s 초기화 완료", names[i]);
+        if (stationary) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
-
-    if (all_ok) {
-        RCLCPP_INFO(this->get_logger(), "모든 모터 드라이버 초기화 완료");
-    } else {
-        RCLCPP_WARN(this->get_logger(), "일부 모터 초기화 실패 - 연결 및 주소 확인 필요");
+    if (!stationary) {
+        RCLCPP_ERROR(get_logger(), "BL80R did not confirm standstill; setup aborted");
+        return false;
     }
-    return all_ok;
+    for (size_t i = 0; i < slave_addrs_.size(); ++i) {
+        const auto addr = slave_addrs_[i];
+        // Avoid rewriting EEPROM values on every startup. Always read back a change.
+        const auto setting = [&](uint16_t reg, uint16_t desired) {
+            uint16_t actual = 0;
+            if (!modbus_read(addr, reg, actual)) return false;
+            if (actual == desired) return true;
+            if (!modbus_write(addr, reg, desired)) return false;
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            return modbus_read(addr, reg, actual) && actual == desired;
+        };
+        if (!setting(REG_STOP_MODE, 1) || // 1=brake in BOTH read/write tables.
+            !setting(REG_CONTROL_MODE, external_brake_enabled_ ? 0 : 2) ||
+            !setting(REG_BRK_LEVEL, brk_active_level_) ||
+            !setting(REG_RUN_MODE, 0) ||
+            !setting(REG_LOOP_MODE, 0) || // BL80R: 0=closed loop, opposite to BL40R.
+            !setting(REG_SPEED_MODE, 1) ||
+            !setting(REG_POLE_PAIRS, pole_pairs_) ||
+            !setting(REG_MAX_SPEED, max_motor_rpm_) ||
+            !setting(REG_ACCEL_TIME, accel_time_ms_) ||
+            !setting(REG_DECEL_TIME, decel_time_ms_) ||
+            !setting(REG_REVERSING_MODE, 1) || // software profile handles reversal.
+            !setting(REG_FEEDBACK_RATIO, 10)) { // ratio=1.0: feedback is motor-shaft RPM.
+            RCLCPP_ERROR(get_logger(), "BL80R setup/readback failed addr=%u", addr);
+            return false;
+        }
+        // Speed=0 is outside the documented 50..max range. STOP is the zero command.
+        if (!modbus_write(addr, REG_DIRECTION, DIR_STOP)) return false;
+        last_direction_[i] = DIR_STOP;
+        last_speed_[i] = 0;
+    }
+    // Read firmware once after setup; the manual defines no version encoding.
+    for (const auto addr : slave_addrs_) {
+        uint16_t value = 0;
+        std_msgs::msg::String info;
+        const bool ok = modbus_read(addr, REG_FIRMWARE, value);
+        info.data = "startup addr=" + std::to_string(addr) + " firmware_raw=" +
+            (ok ? std::to_string(value) : "unavailable");
+        pub_motor_info_->publish(info);
+        if (ok) RCLCPP_INFO(get_logger(), "%s", info.data.c_str());
+        else RCLCPP_WARN(get_logger(), "%s", info.data.c_str());
+    }
+    // Last startup gate, before accepting cmd_vel or releasing the BRK request.
+    // STOP may reset a drive alarm (manual p.4); this checks the current alarm,
+    // not an alarm history from before startup.
+    bool alarms_clear = true;
+    for (const auto addr : slave_addrs_) {
+        uint16_t code = 0;
+        const bool ok = modbus_read(addr, REG_ALARM_CODE, code);
+        if (!ok || code != 0) {
+            alarms_clear = false;
+            if (ok) motor_alarm_active_ = true;
+            RCLCPP_ERROR(get_logger(), "Startup alarm check failed addr=%u reply=%s code=0x%04X",
+                         addr, ok ? "received" : "missing", code);
+        }
+    }
+    if (!alarms_clear) return false;
+    RCLCPP_INFO(get_logger(), "BL80R setup complete; set P-sv manually and ACC/DEC to zero");
+    return true;
 }
 
 void MobileRS485Node::cmd_vel_callback(const geometry_msgs::msg::Twist::SharedPtr msg)
@@ -283,30 +326,83 @@ void MobileRS485Node::cmd_vel_callback(const geometry_msgs::msg::Twist::SharedPt
     stop_requested_ = zero;
     target_wheel_rpms_ = differential_rpms(msg->linear.x, msg->angular.z, track_width_, wheel_radius_,
                                           static_cast<double>(max_motor_rpm_) / gear_ratio_);
+    for (size_t i = 0; i < 4; ++i)
+        if (!motor_enabled_[i]) target_wheel_rpms_[i] = 0.0f;
     last_cmd_vel_time_ = steady_clock_.now();
+}
+
+void MobileRS485Node::publish_brake(bool engaged)
+{
+    if (!rclcpp::ok(get_node_base_interface()->get_context())) return;
+    std_msgs::msg::Bool msg;
+    msg.data = engaged; // logical request, not the electrical GPIO level.
+    pub_motor_brake_->publish(msg);
+}
+
+void MobileRS485Node::server_servo_control(
+    const std::shared_ptr<ist_drive_interfaces::srv::ServoControl::Request> req,
+    std::shared_ptr<ist_drive_interfaces::srv::ServoControl::Response> res)
+{
+    if (req->node_id > 4) {
+        res->success = false;
+        res->message = "Invalid node_id: expected 0 (all), 1 FL, 2 FR, 3 RL, 4 RR";
+        return;
+    }
+    if (req->mode && (motor_alarm_active_ || rs485_failed_ || stopped_)) {
+        res->success = false;
+        res->message = "Latched motor/communication fault; restart after inspection";
+        return;
+    }
+    std::array<bool, 4> selection{};
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        for (size_t i = 0; i < 4; ++i) {
+            if (req->node_id != 0 && req->node_id != i + 1) continue;
+            selection[i] = true;
+            motor_enabled_[i] = false;
+            target_wheel_rpms_[i] = 0.0f;
+        }
+    }
+    if (!req->mode && req->node_id == 0) publish_brake(true);
+    // Enable also starts stopped: never replay a target from before disable.
+    if (!stop_selected_motors_brake(selection)) {
+        handle_rs485_failure("ServoControl stop failed");
+        res->success = false;
+        res->message = "Motor stop command was not acknowledged";
+        return;
+    }
+    bool all_disabled;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        for (size_t i = 0; i < 4; ++i) {
+            if (selection[i]) motor_enabled_[i] = req->mode;
+        }
+        all_disabled = std::none_of(motor_enabled_.begin(), motor_enabled_.end(), [](bool x) { return x; });
+    }
+    if (!motor_alarm_active_ && !rs485_failed_) publish_brake(all_disabled);
+    res->success = true;
+    res->message = "Motor control updated for node_id=" + std::to_string(req->node_id);
 }
 
 void MobileRS485Node::bus_tick()
 {
     if (stopped_) {
         // A USB/bus interruption may also lose the first brake request.
-        if (std::any_of(direction_unconfirmed_.begin(), direction_unconfirmed_.end(), [](bool x) { return x; }))
+        if (speed_batch_unconfirmed_ ||
+            std::any_of(direction_unconfirmed_.begin(), direction_unconfirmed_.end(), [](bool x) { return x; }))
             stop_all_motors();
+        cmd_timer_->reset();
         return;
     }
     send_commands();
-    // Once the complete zero-speed batch has been acknowledged, apply the
+    // Once the complete zero-command batch has been acknowledged, apply the
     // holding brake before feedback, provided the latest input still requests stop.
     if (!stopped_) brake_for_latest_stop();
-    const auto now = std::chrono::steady_clock::now();
-    // A four-drive write takes longer than the 20ms timer period. With separate
-    // timers the always-ready command timer starves feedback for the entire joy
-    // ramp. Reserve the read round inside the same bus callback instead.
-    if (!stopped_ && now >= next_feedback_) {
-        const bool can_read = now >= read_ready_;
-        publish_feedback();
-        if (can_read) next_feedback_ = now + std::chrono::milliseconds(feedback_period_ms_);
-    }
+    if (!stopped_) publish_feedback();
+    // A serial batch exceeds 20ms. An always-ready timer can starve services
+    // in this mutually-exclusive callback group until the cmd watchdog expires.
+    // Rearm from completion so ServoControl gets an execution window.
+    cmd_timer_->reset();
 }
 
 void MobileRS485Node::send_commands()
@@ -321,6 +417,8 @@ void MobileRS485Node::send_commands()
         std::lock_guard<std::mutex> lock(state_mutex_);
         target_rpms   = target_wheel_rpms_;
         normal_stop_requested = stop_requested_;
+        for (size_t i = 0; i < 4; ++i)
+            if (!motor_enabled_[i]) target_rpms[i] = 0.0f;
         auto elapsed_ms = (steady_clock_.now() - last_cmd_vel_time_).nanoseconds() / 1000000LL;
         if (elapsed_ms > cmd_timeout_ms_) {
             watchdog_expired = true;
@@ -359,6 +457,10 @@ void MobileRS485Node::send_commands()
     profile_time_ = now;
     std::array<uint16_t, 4> speeds{}, directions = last_direction_;
     for (size_t i = 0; i < 4; ++i) {
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            if (!motor_enabled_[i]) profiled[i] = 0.0f;
+        }
         speeds[i] = static_cast<uint16_t>(std::lround(std::min(
             std::abs(profiled[i]) * gear_ratio_, static_cast<float>(max_motor_rpm_))));
         if (speeds[i] != 0) {
@@ -366,52 +468,45 @@ void MobileRS485Node::send_commands()
         }
     }
 
-    // Start and reverse by sending only the requested directions, then one
-    // complete speed batch. No zero/opposite-direction priming or startup dwell.
-    // A BL40 that ignores its first post-brake command requires an explicit
-    // direction change from the caller; stalled-wheel protection still applies.
-    if (brake_for_latest_stop()) return;
-    // Only the first direction/speed batch after a completed holding brake
-    // uses 8ms request pacing. Sustained traffic, reads and safety stops keep
-    // 12ms; every request still observes the same drive's 40ms recovery guard.
-    const bool starting = std::all_of(last_direction_.begin(), last_direction_.end(),
-        [](uint16_t direction) { return direction == DIR_BRAKE; }) &&
-        std::all_of(last_speed_.begin(), last_speed_.end(), [](uint16_t speed) { return speed == 0; });
-    const int request_interval_ms = starting ? 8 : 12;
-    bool turning = false;
-    for (size_t i = 0; i < speeds.size(); ++i) {
-        if (speeds[i] == 0 || (!direction_unconfirmed_[i] && directions[i] == last_direction_[i])) continue;
-        turning = true;
-        if (!write_direction(i, directions[i], request_interval_ms)) {
-            // The drive may have acted even if its reply was lost. Request zero
-            // until the latest direction is confirmed, including a change back.
-            speeds[i] = 0;
-            profiled[i] = 0.0f;
-        }
+    // BL80R does not document SPEED=0. Below 50 motor RPM, request STOP,
+    // but keep integrating the profile so acceleration can cross the deadband.
+    bool changed = false;
+    for (size_t i = 0; i < 4; ++i) {
+        if (speeds[i] < MIN_MOTOR_RPM) speeds[i] = 0;
+        if (speeds[i] == 0) directions[i] = DIR_STOP;
+        changed |= directions[i] != last_direction_[i] || direction_unconfirmed_[i];
     }
-    if (brake_for_latest_stop()) return;
-    // Rewrite speed after direction: the BL40 can clear its internal speed on
-    // a direction edge. An unchanged magnitude still needs a fresh speed write.
-    if (turning || speed_batch_unconfirmed_ || speeds != last_speed_ || now - last_speed_batch_ >= milliseconds(500)) {
+    if (changed || speed_batch_unconfirmed_ || speeds != last_speed_ ||
+        now - last_speed_batch_ >= milliseconds(500)) {
         speed_batch_unconfirmed_ = false;
-        for (size_t i = 0; i < speeds.size(); ++i) {
-            const bool ok = modbus_write_fast(slave_addrs_[i], REG_SPEED, speeds[i], turning ? request_interval_ms : 12);
-            // A missing ACK must not hide a persistently stationary wheel from the RPM monitor.
-            expected_motion_rpm_[i] = ok && !direction_unconfirmed_[i]
-                ? static_cast<float>(speeds[i]) / gear_ratio_ : std::abs(target_rpms[i]);
+        std::array<bool, 4> acknowledged{};
+        // Stage all speeds first, then changed directions. This preserves
+        // SPEED-before-RUN and overlaps the per-drive 40ms recovery waits.
+        for (size_t i = 0; i < 4; ++i) {
+            acknowledged[i] = speeds[i] == 0
+                ? (last_direction_[i] == DIR_STOP && !direction_unconfirmed_[i]) || write_direction(i, DIR_STOP)
+                : modbus_write(slave_addrs_[i], REG_SPEED, speeds[i]);
+        }
+        for (size_t i = 0; i < 4; ++i) {
+            bool ok = acknowledged[i];
+            if (ok && speeds[i] != 0 && (directions[i] != last_direction_[i] || direction_unconfirmed_[i]))
+                ok = write_direction(i, directions[i]);
+            expected_motion_rpm_[i] = ok ? static_cast<float>(speeds[i]) / gear_ratio_ : std::abs(target_rpms[i]);
             if (expected_motion_rpm_[i] < 8.0f) motion_missing_since_[i] = SteadyTime{};
             if (!ok) {
                 speed_batch_unconfirmed_ = true;
                 profiled[i] = profiled_wheel_rpms_[i];
+                if (speeds[i] == 0 || normal_stop_requested ||
+                    ++speed_write_failures_[i] >= SPEED_WRITE_FAIL_THRESHOLD) {
+                    handle_rs485_failure("BL80R command failed addr=" + std::to_string(slave_addrs_[i]));
+                    return;
+                }
                 continue;
             }
+            speed_write_failures_[i] = 0;
             last_speed_[i] = speeds[i];
         }
         last_speed_batch_ = steady_clock::now();
-        if (normal_stop_requested && speed_batch_unconfirmed_) {
-            handle_rs485_failure();
-            return;
-        }
     }
     profiled_wheel_rpms_ = profiled;
 }
@@ -426,20 +521,20 @@ bool MobileRS485Node::brake_for_latest_stop()
             return false;
         // Only acknowledged command state gates a normal brake. Never use
         // delayed RPM feedback, and never brake merely for a profile zero crossing.
-        // Requiring all four zero writes avoids stopping one wheel before the rest.
+        // Requiring all four acknowledged zero commands avoids stopping one wheel before the rest.
         if (std::any_of(profiled_wheel_rpms_.begin(), profiled_wheel_rpms_.end(),
                         [](float rpm) { return rpm != 0.0f; }) ||
             std::any_of(last_speed_.begin(), last_speed_.end(),
                         [](uint16_t rpm) { return rpm != 0; }))
             return false;
     }
-    // The normal ramp and all zero-speed writes have completed. Apply the
+    // The normal ramp and all STOP acknowledgements have completed. Apply the
     // holding brake to all four without an additional parking delay.
     // Once a bus batch begins, finish the whole group; a newer move is handled
     // on the next tick using the requested direction and a complete speed batch.
     for (size_t i = 0; i < last_direction_.size(); ++i) {
-        if (last_direction_[i] == DIR_BRAKE && !direction_unconfirmed_[i]) continue;
-        if (!write_direction(i, DIR_BRAKE)) {
+        if (last_direction_[i] == DIR_STOP && !direction_unconfirmed_[i]) continue;
+        if (!write_direction(i, DIR_STOP)) {
             handle_rs485_failure();
             return true;
         }
@@ -451,11 +546,17 @@ bool MobileRS485Node::brake_for_latest_stop()
     return true;
 }
 
-bool MobileRS485Node::write_direction(size_t wheel, uint16_t direction, int request_interval_ms)
+bool MobileRS485Node::write_direction(size_t wheel, uint16_t direction)
 {
-    const bool ok = modbus_write_fast(slave_addrs_[wheel], REG_DIRECTION, direction, request_interval_ms);
+    const bool ok = modbus_write(slave_addrs_[wheel], REG_DIRECTION, direction);
     direction_unconfirmed_[wheel] = !ok;
     if (ok) last_direction_[wheel] = direction;
+    feedback_index_ = 0; // Do not combine feedback from before and after a direction change.
+    // A fully acknowledged STOP ends the preceding running interval. Repeated
+    // intentional disable/enable must not look like a lost-feedback motion fault.
+    if (std::all_of(last_direction_.begin(), last_direction_.end(), [](uint16_t d) { return d == DIR_STOP; }) &&
+        std::none_of(direction_unconfirmed_.begin(), direction_unconfirmed_.end(), [](bool x) { return x; }))
+        feedback_deadline_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
     read_ready_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(150);
     return ok;
 }
@@ -467,19 +568,48 @@ void MobileRS485Node::publish_feedback()
     const auto now = std::chrono::steady_clock::now();
     if (now < read_ready_) {
         // Never let repeated sign changes silently starve the fault monitor.
-        if (now - feedback_time_ > std::chrono::milliseconds(1500)) {
-            handle_rs485_failure();
+        if (now > feedback_deadline_) {
+            handle_rs485_failure("모터 구동 중 피드백 읽기 유예 1500ms 초과");
         }
         return;
     }
-    static constexpr const char* motor_names[] = {"FL", "FR", "RL", "RR"};
-
-    std::array<float, 4> wheel_rpms{};
-    const bool fresh = read_motor_rpms(wheel_rpms);
+    // At most ONE read transaction per bus callback. Spread alarm reads over
+    // the four drives (~2s total), instead of delaying control with eight reads.
+    if (feedback_index_ == 0 && now >= next_alarm_) {
+        const auto i = alarm_index_;
+        alarm_index_ = (alarm_index_ + 1) % 4;
+        next_alarm_ = now + std::chrono::milliseconds(500);
+        uint16_t code = 0;
+        if (modbus_read(slave_addrs_[i], REG_ALARM_CODE, code)) {
+            std_msgs::msg::String info;
+            info.data = "addr=" + std::to_string(slave_addrs_[i]) +
+                (code ? " BL80R alarm code " + std::to_string(code) : " No Error");
+            pub_motor_info_->publish(info);
+            if (code && !motor_alarm_active_.exchange(true)) {
+                publish_brake(true);
+                stop_all_motors();
+            }
+        }
+        return;
+    }
+    if (feedback_index_ == 0) {
+        if (now < next_feedback_) return;
+        next_feedback_ = now + std::chrono::milliseconds(feedback_period_ms_);
+    }
+    const auto i = feedback_index_;
+    uint16_t raw = 0;
+    const bool fresh = modbus_read(slave_addrs_[i], REG_FEEDBACK_SPEED, raw);
+    if (fresh) {
+        pending_feedback_[i] = raw / static_cast<float>(gear_ratio_) *
+            direction_to_feedback_sign(last_direction_[i], reverse_install_[i]);
+        if (++feedback_index_ < 4) return;
+    }
+    feedback_index_ = 0;
+    auto wheel_rpms = pending_feedback_;
     if (fresh) {
         have_feedback_ = true;
         rs485_consec_fail_ = 0;  // 성공 시 카운터 초기화
-        feedback_time_ = std::chrono::steady_clock::now();
+        feedback_deadline_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
         std::lock_guard<std::mutex> lock(state_mutex_);
         feedback_wheel_rpms_ = wheel_rpms;
     } else {
@@ -526,95 +656,68 @@ void MobileRS485Node::publish_feedback()
         }
     }
 
-    // 알람 코드는 약 2000ms 주기로 확인한다.
-    ++alarm_check_cycle_;
-    if (alarm_check_cycle_ >= std::max(1, 2000 / feedback_period_ms_)) {
-        alarm_check_cycle_ = 0;
-        bool any_alarm = false;
-        for (int i = 0; i < 4; i++) {
-            uint16_t alarm_code = 0;
-            std_msgs::msg::String info_msg;
-            info_msg.data = std::string(motor_names[i]) + " addr=" + std::to_string(slave_addrs_[i]) + " ";
-
-            if (!modbus_read(slave_addrs_[i], REG_ALARM_CODE, alarm_code)) {
-                // transact() logged the failure. Only report a motor state from a valid reply.
-                continue;
-            }
-            if (alarm_code == 0) {
-                info_msg.data += "No Error";
-            } else {
-                any_alarm = true;
-                std::string desc;
-                switch (alarm_code) {
-                    case 0x01: desc = "과전류(Over Current)";      break;
-                    case 0x02: desc = "과전압(Over Voltage)";       break;
-                    case 0x04: desc = "저전압(Under Voltage)";      break;
-                    case 0x08: desc = "홀센서 오류(Hall Sensor)";   break;
-                    case 0x10: desc = "과온도(Over Temperature)";   break;
-                    case 0x20: desc = "과부하(Over Load)";          break;
-                    case 0x40: desc = "드라이버 이상(Driver Fault)";break;
-                    default:   desc = "알 수 없는 알람";             break;
-                }
-                info_msg.data += "alarm code " + std::to_string(alarm_code) + ": " + desc;
-                RCLCPP_WARN(this->get_logger(), "모터 %s (addr=%d) 알람 0x%02X: %s",
-                    motor_names[i], slave_addrs_[i], alarm_code, desc.c_str());
-            }
-
-            pub_motor_info_->publish(info_msg);
-        }
-
-        // 모터 알람은 치명적 고장으로 간주 — 한 번 감지되면 SW로 자동 해제하지 않고
-        // 전원 재부팅 또는 점검 전까지 브레이크를 계속 유지한다.
-        if (any_alarm && !motor_alarm_active_.exchange(true)) {
-            RCLCPP_FATAL(this->get_logger(),
-                "모터 알람 감지 — RS485 브레이크 명령 (재부팅/점검 필요)");
-            stop_all_motors();
-        }
-    }
 }
 
-
-bool MobileRS485Node::read_motor_rpms(std::array<float, 4>& wheel_rpms_out)
+void MobileRS485Node::publish_diagnostic()
 {
-    static constexpr const char* names[] = {"FL", "FR", "RL", "RR"};
-    for (int i = 0; i < 4; i++) {
-        uint16_t raw_value = 0;
-        if (!modbus_read(slave_addrs_[i], REG_FEEDBACK_SPEED, raw_value)) {
-            RCLCPP_DEBUG(this->get_logger(),
-                "모터 %s (addr=%d) RS485 응답 없음", names[i], slave_addrs_[i]);
-            return false;
-        }
-        const float motor_rpm = static_cast<float>(raw_value);
-        const float sign = direction_to_feedback_sign(last_direction_[i], reverse_install_[i]);
+    if (stopped_) return;
+    // Interleave 2 fields x 4 drives over five seconds. These values are for
+    // diagnosis, not a synchronous state snapshot or a safety interlock.
+    static constexpr uint16_t registers[] = {
+        REG_BUS_VOLTAGE, REG_TEMPERATURE};
+    static constexpr const char* fields[] = {
+        "voltage_v", "temperature_c"};
+    const auto wheel = diagnostic_index_ / 2;
+    const auto field = diagnostic_index_ % 2;
+    diagnostic_index_ = (diagnostic_index_ + 1) % 8;
+    uint16_t raw = 0;
+    const bool ok = modbus_read(slave_addrs_[wheel], registers[field], raw);
+    std::ostringstream text;
+    text << "diagnostic addr=" << unsigned(slave_addrs_[wheel]) << " " << fields[field] << "=";
+    if (!ok) text << "unavailable"; // Do not republish a stale value as a fresh reading.
+    else text << std::fixed << std::setprecision(1) << raw * 0.1;
+    std_msgs::msg::String info;
+    info.data = text.str();
+    pub_motor_info_->publish(info);
+}
 
-        wheel_rpms_out[i] = (motor_rpm / static_cast<float>(gear_ratio_)) * sign;
+bool MobileRS485Node::stop_selected_motors_brake(const std::array<bool, 4>& selection)
+{
+    bool all_ok = true;
+    for (size_t i = 0; i < selection.size(); ++i) {
+        if (!selection[i]) continue;
+        const bool ok = write_direction(i, DIR_STOP);
+        if (ok) {
+            last_speed_[i] = 0;
+            profiled_wheel_rpms_[i] = 0.0f;
+            expected_motion_rpm_[i] = 0.0f;
+            motion_missing_since_[i] = SteadyTime{};
+            speed_write_failures_[i] = 0;
+        } else {
+            speed_batch_unconfirmed_ = true;
+        }
+        all_ok = all_ok && ok;
     }
-    return true;
+    profile_time_ = std::chrono::steady_clock::now();
+    return all_ok;
 }
 
 void MobileRS485Node::stop_all_motors()
 {
-    // On faults and shutdown, attempt SPEED=0 and BRAKE for every
-    // wheel even if one ACK fails. The ordinary drive ramp does not delay this.
-    for (size_t i = 0; i < slave_addrs_.size(); i++) {
-        modbus_write_fast(slave_addrs_[i], REG_SPEED, 0);
-        last_speed_[i] = 0;
-        profiled_wheel_rpms_[i] = 0.0f;
-        expected_motion_rpm_[i] = 0.0f;
-        motion_missing_since_[i] = SteadyTime{};
-        const bool ok = modbus_write_fast(slave_addrs_[i], REG_DIRECTION, DIR_BRAKE);
-        direction_unconfirmed_[i] = !ok;
-        if (ok) last_direction_[i] = DIR_BRAKE;
+    // Clear the retry flag only after the entire STOP batch succeeds.
+    if (stop_selected_motors_brake({{true, true, true, true}})) {
+        speed_batch_unconfirmed_ = false;
+    } else {
+        handle_rs485_failure("모터 정지 명령 실패");
     }
-    profile_time_ = std::chrono::steady_clock::now();
 }
 
 uint16_t MobileRS485Node::compute_direction(float wheel_rpm, bool is_reverse_install)
 {
     if (wheel_rpm == 0.0f) return DIR_STOP;
     // 양의 wheel_rpm 기준:
-    //   reverse_install=false: CW  = DIR_FORWARD(1)
-    //   reverse_install=true : CCW = DIR_REVERSE(2)
+    //   reverse_install=false: CW  = DIR_FORWARD(0)
+    //   reverse_install=true : CCW = DIR_REVERSE(1)
     if (is_reverse_install) {
         return (wheel_rpm > 0.0f) ? DIR_REVERSE : DIR_FORWARD;
     } else {
@@ -624,7 +727,7 @@ uint16_t MobileRS485Node::compute_direction(float wheel_rpm, bool is_reverse_ins
 
 float MobileRS485Node::direction_to_feedback_sign(uint16_t direction, bool is_reverse_install)
 {
-    if (direction == DIR_STOP || direction == DIR_BRAKE) {
+    if (direction == DIR_STOP) {
         return 1.0f;
     }
     return ((direction == DIR_REVERSE) != is_reverse_install) ? -1.0f : 1.0f;
@@ -634,29 +737,22 @@ float MobileRS485Node::direction_to_feedback_sign(uint16_t direction, bool is_re
 // timeout is an upper bound only: a successful reply returns immediately.
 bool MobileRS485Node::modbus_write(uint8_t addr, uint16_t reg, uint16_t val)
 {
-    return transact(addr, reg, val, true, 100);
-}
-
-bool MobileRS485Node::modbus_write_fast(uint8_t addr, uint16_t reg, uint16_t val, int request_interval_ms)
-{
-    return transact(addr, reg, val, true, 30, request_interval_ms);
+    return transact(addr, reg, val, true);
 }
 
 bool MobileRS485Node::modbus_read(uint8_t addr, uint16_t reg, uint16_t& val)
 {
-    return transact(addr, reg, val, false, 30);
+    return transact(addr, reg, val, false);
 }
 
-bool MobileRS485Node::transact(uint8_t addr, uint16_t reg, uint16_t& val, bool write, int timeout_ms,
-                                int request_interval_ms)
+bool MobileRS485Node::transact(uint8_t addr, uint16_t reg, uint16_t& val, bool write)
 {
     using namespace std::chrono;
     std::lock_guard<std::mutex> lock(serial_mutex_);
     const auto it = std::find(slave_addrs_.begin(), slave_addrs_.end(), addr);
     const auto i = static_cast<size_t>(it - slave_addrs_.begin());
-    // Keep normal traffic at 12ms; only a bounded post-brake startup batch
-    // requests 8ms. The per-drive recovery applies to both. No hidden retries.
-    auto ready = last_request_ + milliseconds(request_interval_ms);
+    // Conservative host pacing, not a BL80R-specified minimum. No hidden retries.
+    auto ready = last_request_ + milliseconds(12);
     if (i < 4) ready = std::max(ready, last_write_time_[i] + milliseconds(40));
     serial_.inter_frame_delay();
     std::this_thread::sleep_until(ready);
@@ -665,7 +761,7 @@ bool MobileRS485Node::transact(uint8_t addr, uint16_t reg, uint16_t& val, bool w
     uint8_t response[8]{};
     last_request_ = steady_clock::now();
     bool ok = serial_.write_frame(frame);
-    int n = ok ? serial_.read_bytes(response, write ? 8 : 7, timeout_ms) : 0;
+    int n = ok ? serial_.read_bytes(response, write ? 8 : 7, response_timeout_ms_) : 0;
     ok = write ? (n == 8 && std::equal(frame.begin(), frame.end(), response)) :
          parse_read_response(response, static_cast<size_t>(n), addr, val);
     if (write && i < 4) last_write_time_[i] = steady_clock::now();
@@ -674,7 +770,7 @@ bool MobileRS485Node::transact(uint8_t addr, uint16_t reg, uint16_t& val, bool w
         ++transaction_failures_;
         RCLCPP_WARN(get_logger(), "RS485 %s failed addr=%u reg=0x%04X bytes=%d",
                     write ? "WRITE" : "READ", addr, reg, n);
-        std::this_thread::sleep_for(milliseconds(timeout_ms));
+        std::this_thread::sleep_for(milliseconds(response_timeout_ms_));
         serial_.flush_input();
     } else if (write && (reg == REG_SPEED || reg == REG_DIRECTION)) {
         RCLCPP_DEBUG(get_logger(), "ACK steady=%.6f addr=%u reg=0x%04X value=%u",
@@ -693,6 +789,7 @@ void MobileRS485Node::handle_rs485_failure(const std::string& reason)
 
     // send_commands / publish_feedback 추가 실행 차단
     stopped_.store(true);
+    publish_brake(true); // Independent BRK request before potentially blocking bus writes.
 
     RCLCPP_FATAL(this->get_logger(),
         "%s — RS485 브레이크 명령", reason.c_str());

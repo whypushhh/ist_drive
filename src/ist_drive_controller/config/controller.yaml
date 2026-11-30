@@ -1,4 +1,4 @@
 /**/drive_controller:
   ros__parameters:
-    radio_timeout_ms: 250     # 두 모드 모두 마지막 수신기 모드 입력 기준
+    radio_timeout_ms: 250     # 두 모드 모두 마지막 joy/heartbeat 수신 기준
     command_timeout_ms: 300   # 선택한 속도 입력의 유효 시간

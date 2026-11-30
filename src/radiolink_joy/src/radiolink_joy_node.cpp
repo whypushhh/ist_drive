@@ -3,6 +3,7 @@
 #include <geometry_msgs/msg/twist.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <std_msgs/msg/bool.hpp>
+#include <std_msgs/msg/empty.hpp>
 #include <std_msgs/msg/string.hpp>
 #include <std_msgs/msg/u_int16_multi_array.hpp>
 #include <poll.h>
@@ -22,6 +23,9 @@ public:
     Receiver() : Node("radiolink_joy")
     {
         port_ = declare_parameter<std::string>("port", "/dev/ttyUSB0");
+        const int timeout_ms = declare_parameter<int>("signal_timeout_ms", 250);
+        if (timeout_ms <= 0) throw std::invalid_argument("signal_timeout_ms must be positive");
+        signal_timeout_ = std::chrono::milliseconds(timeout_ms);
         auto& m = mapping_;
         m.forward = declare_parameter<int>("forward_channel", m.forward);
         m.turn = declare_parameter<int>("turn_channel", m.turn);
@@ -47,8 +51,10 @@ public:
             !std::isfinite(m.max_linear) || !std::isfinite(m.max_angular))
             throw std::invalid_argument("Invalid SBUS calibration or speed limits");
         raw_ = create_publisher<std_msgs::msg::UInt16MultiArray>("joy/channels", 1);
-        mode_ = create_publisher<std_msgs::msg::String>("joy/requested_mode", 1);
-        swa_ = create_publisher<std_msgs::msg::Bool>("joy/swa", 1);
+        const auto state_qos = rclcpp::QoS(1).reliable().transient_local();
+        mode_ = create_publisher<std_msgs::msg::String>("joy/requested_mode", state_qos);
+        swa_ = create_publisher<std_msgs::msg::Bool>("joy/swa", state_qos);
+        heartbeat_ = create_publisher<std_msgs::msg::Empty>("joy/heartbeat", 1);
         cmd_ = create_publisher<geometry_msgs::msg::Twist>("joy/cmd_vel", 1);
         timer_ = create_wall_timer(5ms, [this] { tick(); });
     }
@@ -58,12 +64,18 @@ public:
 private:
     void publish(const Controls& controls)
     {
-        std_msgs::msg::String mode;
-        mode.data = controls.mode;
-        mode_->publish(mode);
-        std_msgs::msg::Bool swa;
-        swa.data = controls.swa;
-        swa_->publish(swa);
+        if (!last_mode_ || *last_mode_ != controls.mode) {
+            std_msgs::msg::String mode;
+            mode.data = controls.mode;
+            mode_->publish(mode);
+            last_mode_ = mode.data;
+        }
+        if (!last_swa_ || *last_swa_ != controls.swa) {
+            std_msgs::msg::Bool swa;
+            swa.data = controls.swa;
+            swa_->publish(swa);
+            last_swa_ = swa.data;
+        }
         geometry_msgs::msg::Twist cmd;
         cmd.linear.x = controls.linear;
         cmd.angular.z = controls.angular;
@@ -75,6 +87,7 @@ private:
         close(fd_);
         fd_ = -1;
         decoder_ = Decoder{};
+        last_frame_.reset();
         publish({"stop", 0, 0, false});
         RCLCPP_WARN(get_logger(), "SBUS disconnected: %s", port_.c_str());
     }
@@ -82,6 +95,11 @@ private:
     void tick()
     {
         const auto now = Clock::now();
+        if (last_frame_ && now - *last_frame_ >= signal_timeout_) {
+            last_frame_.reset();
+            decoder_ = Decoder{};
+            publish({"stop", 0, 0, false});
+        }
         if (fd_ < 0) {
             if (now < next_open_) return;
             next_open_ = now + 1s;
@@ -122,12 +140,15 @@ private:
             }
         }
         if (!latest) return;
+        last_frame_ = now;
         next_signal_warning_ = now + 5s;
         latest->signal_lost = saw_link_loss;
         std_msgs::msg::UInt16MultiArray raw;
         raw.data.assign(latest->channels.begin(), latest->channels.end());
         raw_->publish(raw);
         publish(map_controls(*latest, mapping_));
+        // Only decoded input renews liveness; cached switch states never do.
+        heartbeat_->publish(std_msgs::msg::Empty{});
     }
 
     std::string port_;
@@ -135,10 +156,15 @@ private:
     Decoder decoder_;
     int fd_ = -1;
     Clock::time_point next_open_{}, next_signal_warning_{};
+    std::chrono::milliseconds signal_timeout_{250};
+    std::optional<Clock::time_point> last_frame_;
+    std::optional<std::string> last_mode_;
+    std::optional<bool> last_swa_;
     rclcpp::Clock log_clock_{RCL_STEADY_TIME};
     rclcpp::Publisher<std_msgs::msg::UInt16MultiArray>::SharedPtr raw_;
     rclcpp::Publisher<std_msgs::msg::String>::SharedPtr mode_;
     rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr swa_;
+    rclcpp::Publisher<std_msgs::msg::Empty>::SharedPtr heartbeat_;
     rclcpp::Publisher<geometry_msgs::msg::Twist>::SharedPtr cmd_;
     rclcpp::TimerBase::SharedPtr timer_;
 };

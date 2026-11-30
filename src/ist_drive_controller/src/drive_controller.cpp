@@ -2,6 +2,7 @@
 
 #include <geometry_msgs/msg/twist.hpp>
 #include <rclcpp/rclcpp.hpp>
+#include <std_msgs/msg/empty.hpp>
 #include <std_msgs/msg/string.hpp>
 
 namespace ist_drive_controller {
@@ -15,9 +16,13 @@ public:
     {
         output_ = create_publisher<Twist>("cmd_vel", 1);
         mode_ = create_publisher<String>("mode", rclcpp::QoS(1).transient_local());
-        radio_ = create_subscription<String>("joy/requested_mode", 1, [this](String::ConstSharedPtr msg) {
+        radio_ = create_subscription<String>("joy/requested_mode", rclcpp::QoS(1).reliable().transient_local(), [this](String::ConstSharedPtr msg) {
             if (selector_.request(parse_mode(msg->data), Clock::now())) publish_transition();
         });
+        heartbeat_ = create_subscription<std_msgs::msg::Empty>("joy/heartbeat", 1,
+            [this](std_msgs::msg::Empty::ConstSharedPtr) {
+                if (selector_.heartbeat(Clock::now())) publish_transition();
+            });
         joy_ = command_input("joy/cmd_vel", Mode::joy);
         nav_ = command_input("move_base/cmd_vel", Mode::navigation);
         publish_transition();
@@ -68,6 +73,7 @@ private:
     rclcpp::Publisher<String>::SharedPtr mode_;
     rclcpp::Subscription<Twist>::SharedPtr joy_, nav_;
     rclcpp::Subscription<String>::SharedPtr radio_;
+    rclcpp::Subscription<std_msgs::msg::Empty>::SharedPtr heartbeat_;
     rclcpp::TimerBase::SharedPtr timer_;
 };
 } // namespace ist_drive_controller

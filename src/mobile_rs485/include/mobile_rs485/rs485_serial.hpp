@@ -11,9 +11,14 @@ class RS485Serial {
 public:
     RS485Serial() = default;
     ~RS485Serial();
+    RS485Serial(const RS485Serial&) = delete;
+    RS485Serial& operator=(const RS485Serial&) = delete;
 
     // 포트 열기. 성공 시 true 반환
     bool open(const std::string& port, int baud);
+
+    // Change host baud without releasing the exclusive port lock.
+    bool change_baud(int baud);
 
     // 포트 닫기
     void close();
@@ -33,9 +38,6 @@ public:
 
 private:
     int fd_{-1};
-    uint32_t inter_frame_us_{5000}; // 기본 5ms (9600bps 기준 3.64ms보다 여유있게)
-
-    static int baud_to_speed(int baud);
 };
 
 } // namespace mobile_rs485

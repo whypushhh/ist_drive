@@ -8,6 +8,16 @@
 #include <chrono>
 
 namespace mobile_rs485 {
+namespace {
+speed_t baud_speed(int baud)
+{
+    switch (baud) {
+        case 9600: return B9600;
+        case 19200: return B19200;
+        default: return 0;
+    }
+}
+}
 
 RS485Serial::~RS485Serial()
 {
@@ -16,8 +26,9 @@ RS485Serial::~RS485Serial()
 
 bool RS485Serial::open(const std::string& port, int baud)
 {
-    const auto speed = static_cast<speed_t>(baud_to_speed(baud));
+    const auto speed = baud_speed(baud);
     if (speed == 0) return false;
+    close();
     fd_ = ::open(port.c_str(), O_RDWR | O_NOCTTY | O_NONBLOCK);
     if (fd_ < 0) {
         return false;
@@ -26,15 +37,16 @@ bool RS485Serial::open(const std::string& port, int baud)
     if (flock(fd_, LOCK_EX | LOCK_NB) != 0) {
         ::close(fd_); fd_ = -1; return false;
     }
-    struct termios tty{};
+    termios tty{};
     if (tcgetattr(fd_, &tty) != 0) {
         ::close(fd_);
         fd_ = -1;
         return false;
     }
 
-    cfsetispeed(&tty, speed);
-    cfsetospeed(&tty, speed);
+    if (cfsetispeed(&tty, speed) != 0 || cfsetospeed(&tty, speed) != 0) {
+        ::close(fd_); fd_ = -1; return false;
+    }
 
     // 8N1
     tty.c_cflag &= ~CSIZE;
@@ -61,9 +73,6 @@ bool RS485Serial::open(const std::string& port, int baud)
 
     tcflush(fd_, TCIOFLUSH);
 
-    // BL40에서 검증한 요청 전 최소 유휴 시간.
-    inter_frame_us_ = static_cast<uint32_t>(4000.0);
-
     return true;
 }
 
@@ -76,6 +85,17 @@ void RS485Serial::close()
     }
 }
 
+bool RS485Serial::change_baud(int baud)
+{
+    const auto speed = baud_speed(baud);
+    if (fd_ < 0 || speed == 0) return false;
+    termios tty{};
+    if (tcgetattr(fd_, &tty) != 0 || cfsetispeed(&tty, speed) != 0 ||
+        cfsetospeed(&tty, speed) != 0) return false;
+    // Apply after pending output drains, without closing/releasing the port lock.
+    return tcsetattr(fd_, TCSADRAIN, &tty) == 0 && tcflush(fd_, TCIFLUSH) == 0;
+}
+
 bool RS485Serial::write_frame(const std::vector<uint8_t>& frame)
 {
     if (fd_ < 0) return false;
@@ -84,9 +104,7 @@ bool RS485Serial::write_frame(const std::vector<uint8_t>& frame)
     if (written < 0 || static_cast<size_t>(written) != frame.size()) {
         return false;
     }
-    // 전송 완료까지 대기 (tcdrain: TX 버퍼 flush)
-    tcdrain(fd_);
-    return true;
+    return tcdrain(fd_) == 0;
 }
 
 void RS485Serial::flush_input()
@@ -128,19 +146,7 @@ int RS485Serial::read_bytes(uint8_t* buf, int expected_len, int timeout_ms)
 
 void RS485Serial::inter_frame_delay()
 {
-    usleep(inter_frame_us_);
-}
-
-int RS485Serial::baud_to_speed(int baud)
-{
-    switch (baud) {
-        case 9600:   return B9600;
-        case 19200:  return B19200;
-        case 38400:  return B38400;
-        case 57600:  return B57600;
-        case 115200: return B115200;
-        default:     return 0;
-    }
+    usleep(4000); // >= 3.5 characters even at 9600 8N1.
 }
 
 } // namespace mobile_rs485
