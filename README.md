@@ -2,6 +2,12 @@
 
 라즈베리파이의 `ist` 계정에서 `./build.sh`로 이미지를 빌드합니다. 두 실행 방식 모두 호스트의 프로젝트를 컨테이너의 `/home/ist/ist_drive`에 연결합니다.
 
+`src`·`build`·`install`·`log`는 호스트와 컨테이너에서 같은 디렉터리를 공유합니다. `run.sh`는 호스트 시간대도 전달하므로 한국 시간인 호스트에서는 컨테이너도 KST로 표시합니다. Linux에서는 `/etc/localtime`과 존재하는 `/etc/timezone`을 읽기 전용으로 연결합니다. 기존 컨테이너에는 생성 시의 환경·마운트가 남으므로 새 실행 설정은 컨테이너를 다시 만들 때 적용됩니다.
+
+기본 빌드는 `--symlink-install` 없이 실제 파일을 설치합니다. 같은 CPU 아키텍처·호환되는 Linux/ROS 2 Humble 및 의존성이 갖춰진 실행 환경에는 `install`만 복사할 수 있습니다. 실행할 때 `/opt/ros/humble/setup.bash`와 복사한 `install/local_setup.bash`를 순서대로 source합니다. YAML·launch 파일을 수정한 경우에도 다시 빌드해야 설치본에 반영됩니다.
+
+기존 `--symlink-install` 산출물에는 `src`·`build`를 가리키는 링크가 남을 수 있습니다. 일반 설치로 처음 전환할 때는 실행 중인 노드를 종료하고 기존 `build`·`install`을 백업한 뒤 새로 빌드합니다. `AMENT_CMAKE_SYMLINK_INSTALL=OFF`만으로 기존 설치 링크가 모두 제거되는 것은 아닙니다.
+
 | 호스트 명령 | 컨테이너 동작 |
 |---|---|
 | `./run.sh develop` | 대화형 Bash 셸을 엽니다. 필요한 시점에 직접 빌드하고 실행합니다. |
@@ -15,7 +21,7 @@
 `./run.sh develop`으로 연 컨테이너 셸에서 수신기 패키지만 빌드하고 실행합니다. 호스트에서 수신기에 `/dev/ttyJoy` udev 이름을 지정했다면 아래 명령을 그대로 사용합니다.
 
 ```bash
-colcon build --symlink-install --packages-up-to radiolink_joy
+colcon build --packages-up-to radiolink_joy --cmake-args -DAMENT_CMAKE_SYMLINK_INSTALL=OFF
 source install/local_setup.bash
 ros2 launch radiolink_joy radiolink_joy.launch.py sbus_port:=/dev/ttyJoy
 ```
@@ -27,7 +33,7 @@ ros2 launch radiolink_joy radiolink_joy.launch.py sbus_port:=/dev/ttyJoy
 개발 셸에서 전체를 빌드한 뒤 수신기와 모드 컨트롤러를 함께 실행합니다.
 
 ```bash
-colcon build --symlink-install --parallel-workers 2 --cmake-args -DCMAKE_BUILD_TYPE=Release
+colcon build --parallel-workers 2 --cmake-args -DCMAKE_BUILD_TYPE=Release -DAMENT_CMAKE_SYMLINK_INSTALL=OFF
 source install/local_setup.bash
 ros2 launch ist_drive_bringup drive.launch.py sbus_port:=/dev/ttyJoy
 ```
@@ -39,6 +45,8 @@ ros2 launch ist_drive_bringup drive.launch.py sbus_port:=/dev/ttyJoy
 모드는 기존과 동일하게 SWB 위=`joy`, 가운데=`stop`, 아래=`navigation`입니다. `rest_api` 모드는 사용하지 않습니다. SWA는 별도의 `std_msgs/Bool` 토픽 `joy/swa`로 발행하며, 현재 이 저장소에는 이를 받아 장치를 제어하는 구독자는 없습니다.
 
 `joy/requested_mode`와 `joy/swa`는 최초 상태와 값이 바뀔 때만 발행합니다. 두 토픽은 reliable/transient-local(depth=1)이므로, 늦게 접속한 구독자는 transient-local QoS로 현재 상태를 받을 수 있습니다.
+
+조이스틱 launch 터미널에는 최초 상태와 변경 시 `Requested mode: joy -> stop`, `SWA: false -> true` 형식의 INFO 로그가 표시됩니다. 최초 상태의 이전 값은 `(initial)`로 표시하며, 같은 값이 계속 수신되면 로그를 반복하지 않습니다. `ist_drive_controller`의 기존 `Drive mode: stop` 로그는 수신 감시를 반영해 실제 적용한 주행 모드를 뜻합니다.
 
 ```bash
 ros2 topic echo /ist_robotics/joy/requested_mode --qos-durability transient_local
@@ -147,7 +155,7 @@ BL80R의 주소는 SW1~SW3 DIP로 설정하고, baud는 0x0006으로 설정합�
 모터 4대를 정지시키고 모터 노드 등 같은 포트를 사용하는 프로그램을 종료합니다. DIP 주소를 각각 1, 2, 3, 4로 지정하면 4대를 연결한 상태에서 한 번에 설정할 수 있습니다. 개발 컨테이너에서 빌드한 뒤 아래 두 실행 방식 중 하나를 사용합니다.
 
 ```bash
-colcon build --symlink-install --packages-up-to mobile_rs485
+colcon build --packages-up-to mobile_rs485 --cmake-args -DAMENT_CMAKE_SYMLINK_INSTALL=OFF
 source install/local_setup.bash
 ros2 run mobile_rs485 set_motor_baud
 # 위와 동일: ros2 run mobile_rs485 set_motor_baud 19200

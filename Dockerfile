@@ -5,7 +5,7 @@ ARG IST_GID=1000
 ENV HOME=/home/ist
 ENV IST_WORKSPACE=/home/ist/ist_drive
 
-RUN apt-get update && apt-get install -y --no-install-recommends sudo \
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends sudo tzdata \
     && rm -rf /var/lib/apt/lists/* \
     && (getent group "${IST_GID}" >/dev/null || groupadd --gid "${IST_GID}" ist) \
     && groupadd --force plugdev \

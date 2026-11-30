@@ -42,6 +42,23 @@ args=(--name ist_drive --hostname "$(hostname)" --privileged --network host --ip
       --workdir "$workspace" --volume "$root:$workspace" --volume /dev:/dev
       --env "ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-28}" --env "SBUS_PORT=${SBUS_PORT:-}"
       --env "MOTOR_PORT=${MOTOR_PORT:-}" --env "ENABLE_MOTOR=$motor")
+# Share the host timezone as well as its clock. Docker images otherwise use UTC.
+host_timezone="${TZ:-}"
+if [[ -z "$host_timezone" ]]; then
+    timezone_path="$(readlink /etc/localtime 2>/dev/null || true)"
+    case "$timezone_path" in
+        */zoneinfo/*) host_timezone="${timezone_path#*/zoneinfo/}" ;;
+    esac
+fi
+if [[ -z "$host_timezone" && -r /etc/timezone ]]; then
+    host_timezone="$(</etc/timezone)"
+fi
+if [[ -n "$host_timezone" ]]; then args+=(--env "TZ=$host_timezone"); fi
+if [[ "$(uname -s)" == Linux ]]; then
+    for file in /etc/localtime /etc/timezone; do
+        if [[ -f "$file" ]]; then args+=(--volume "$file:$file:ro"); fi
+    done
+fi
 for dir in /etc/udev/rules.d /run/lock; do
     if [[ -d "$dir" ]]; then args+=(--volume "$dir:$dir"); fi
 done

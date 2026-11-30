@@ -68,12 +68,17 @@ private:
             std_msgs::msg::String mode;
             mode.data = controls.mode;
             mode_->publish(mode);
+            RCLCPP_INFO(get_logger(), "Requested mode: %s -> %s",
+                        last_mode_ ? last_mode_->c_str() : "(initial)", mode.data.c_str());
             last_mode_ = mode.data;
         }
         if (!last_swa_ || *last_swa_ != controls.swa) {
             std_msgs::msg::Bool swa;
             swa.data = controls.swa;
             swa_->publish(swa);
+            RCLCPP_INFO(get_logger(), "SWA: %s -> %s",
+                        last_swa_ ? (*last_swa_ ? "true" : "false") : "(initial)",
+                        swa.data ? "true" : "false");
             last_swa_ = swa.data;
         }
         geometry_msgs::msg::Twist cmd;

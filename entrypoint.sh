@@ -3,7 +3,7 @@
 set -eo pipefail
 cd -- "${IST_WORKSPACE:-/home/ist/ist_drive}"
 source ./ros2_setting.sh
-colcon build --symlink-install --parallel-workers 2 --cmake-args -DCMAKE_BUILD_TYPE=Release
+colcon build --parallel-workers 2 --cmake-args -DCMAKE_BUILD_TYPE=Release -DAMENT_CMAKE_SYMLINK_INSTALL=OFF
 source install/local_setup.bash
 
 args=("enable_motor:=${ENABLE_MOTOR:-false}")
