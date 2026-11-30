@@ -148,9 +148,9 @@ ros2 service call /ist_robotics/cmd/servo_control ist_drive_interfaces/srv/Servo
 
 ### BL80R 유틸리티
 
-BL80R의 주소는 SW1~SW3 DIP로 설정하고, baud는 0x0006으로 설정합니다. 매뉴얼 5~6쪽의 설정값 중 0=9600, 2=19200만 사용하며 출고값은 9600입니다. 115200이나 주소 변경 레지스터는 명시되어 있지 않습니다. 주소 안내만 하던 `set_motor_address` 실행 파일은 제거했습니다.
+BL80R의 주소는 SW1~SW3 DIP로 설정하고, baud는 0x0006으로 설정합니다. 매뉴얼 5~6쪽의 설정값 중 0=9600, 2=19200만 사용하며 출고값은 9600입니다. 115200이나 주소 변경 레지스터는 명시되어 있지 않습니다.
 
-이전 버전을 이미 빌드한 작업공간은 colcon이 옛 설치 파일을 자동으로 지우지 않으므로, 남아 있다면 `rm -f install/mobile_rs485/lib/mobile_rs485/set_motor_address`로 해당 산출물만 지웁니다(기본 isolated install 기준).
+`mobile_rs485`의 실행 파일은 구동 노드 `mobile_rs485_node`와 통신 속도 설정 도구 `set_motor_baud` 두 개입니다. 이전 버전을 빌드한 작업공간은 colcon이 옛 설치 파일을 자동으로 지우지 않으므로, 남아 있다면 `rm -f install/mobile_rs485/lib/mobile_rs485/test_motor install/mobile_rs485/lib/mobile_rs485/set_motor_address`로 제거한 도구의 산출물만 지웁니다(기본 isolated install 기준).
 
 모터 4대를 정지시키고 모터 노드 등 같은 포트를 사용하는 프로그램을 종료합니다. DIP 주소를 각각 1, 2, 3, 4로 지정하면 4대를 연결한 상태에서 한 번에 설정할 수 있습니다. 개발 컨테이너에서 빌드한 뒤 아래 두 실행 방식 중 하나를 사용합니다.
 
@@ -170,20 +170,6 @@ ros2 run mobile_rs485 set_motor_baud
 
 노드와 `motor.yaml`의 운전 기본값도 19200으로 맞췄습니다. 먼저 유틸리티에서 4대 모두 19200 응답을 확인하고 운전 노드를 실행합니다. **YAML은 호스트 포트 속도만 설정하며 드라이버의 baud는 변경하지 않습니다.** 출고 상태(9600) 그대로는 기본 운전 설정과 통신되지 않습니다. 종료 코드는 0=4대 모두 검증, 1=실패/불명확, 2=잘못된 인자, 3=전원 재인가 후 검증 필요입니다.
 
-`ros2 run mobile_rs485 test_motor scan /dev/ttyRS485 7`은 지원 속도와 주소를 읽기 전용으로 탐색하는 진단 도구로 유지합니다. 회전 시험은 watchdog과 ServoControl이 있는 모터 노드로 수행합니다.
+회전 시험은 watchdog과 ServoControl이 있는 모터 노드로 수행합니다.
 
-`custom_baud.cpp`와 비표준 속도 지원은 제거했습니다. `rs485_serial.cpp`는 표준 `termios`로 9600/19200만 처리하며, `termios2`나 별도 확장 설정 코드를 사용하지 않습니다. 115200은 제공된 BL80R 매뉴얼에 드라이버 설정값이 없으므로 지원하지 않습니다. 호스트 포트 속도를 115200으로 바꾸는 것만으로는 드라이버를 그 속도로 설정할 수 없습니다.
-
-### 하드웨어 없이 회귀시험
-
-ROS 2 개발 컨테이너에서 빌드한 뒤 아래 명령을 실행합니다. Python 시험은 가상 시리얼 포트로 SBUS와 모터 응답을 생성하므로 실제 장치를 사용하지 않습니다.
-
-```bash
-source install/local_setup.bash
-g++ -std=c++17 -Wall -Wextra -Werror -I src/ist_drive_controller/src tests/test_drive_selector.cpp -o /tmp/ist-drive-selector-test
-/tmp/ist-drive-selector-test
-g++ -std=c++17 -Wall -Wextra -Werror -I src/mobile_rs485/include tests/test_bl80_protocol.cpp src/mobile_rs485/src/modbus_rtu.cpp src/mobile_rs485/src/rs485_serial.cpp -o /tmp/ist-bl80-protocol-test
-/tmp/ist-bl80-protocol-test
-python3 tests/test_set_motor_baud.py
-python3 tests/test_ros_integration.py
-```
+`rs485_serial.cpp`는 표준 `termios`로 9600/19200만 처리합니다. 115200은 제공된 BL80R 매뉴얼에 드라이버 설정값이 없으므로 지원하지 않습니다. 호스트 포트 속도를 115200으로 바꾸는 것만으로는 드라이버를 그 속도로 설정할 수 없습니다.
