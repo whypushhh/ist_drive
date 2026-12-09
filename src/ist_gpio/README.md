@@ -53,28 +53,25 @@ sudo apt install -y build-essential cmake linux-libc-dev python3-colcon-common-e
 
 ## 처음 설치하는 순서 (호스트 경로: /home/ist/ist_drive)
 
-1. 호스트에서 위 apt 패키지를 설치하고 이미지를 빌드합니다.
+1. **로컬의 Raspberry Pi 호환 Linux/ROS 2 Humble 빌드 환경**에서 프로젝트를
+   빌드합니다. 프로젝트 루트의 컨테이너 셸에서 실행합니다.
 
    ```bash
-   cd /home/ist/ist_drive
-   ./build.sh
-   ./run.sh develop
-   ```
-
-2. 열린 **컨테이너 셸**에서 빌드합니다. GPIO 준비 전에도 컴파일은 가능합니다.
-
-   ```bash
-   cd /home/ist/ist_drive
    colcon build --parallel-workers 2 --cmake-args -DCMAKE_BUILD_TYPE=Release -DAMENT_CMAKE_SYMLINK_INSTALL=OFF
-   exit
    ```
+
+2. 빌드 결과 `install`을 라즈베리파이의 `/home/ist/ist_drive/install`에 복사합니다.
+   대상과 CPU 아키텍처·ROS 버전·의존성이 맞는 빌드 결과를 사용합니다.
+   실행용 `run.sh`, `entrypoint.sh`, `ros2_setting.sh`도 프로젝트 루트에 배치하고
+   `ist_drive:humble` 이미지를 준비합니다. 라즈베리파이 호스트에는 위 호스트용 apt
+   패키지를 설치합니다. `./run.sh release`는 자동 빌드 없이 설치본을 실행합니다.
 
 3. **호스트 셸**에서 서비스 설치 스크립트를 실행합니다. 첨부된 Farmily 설치
    스크립트를 기반으로 경로·패키지·서비스 이름을 변경하고 PWM 의존성을 제거했습니다.
 
    ```bash
    cd /home/ist/ist_drive
-   bash src/ist_gpio/scripts/install_gpio_service.sh ist
+   bash install/ist_gpio/lib/ist_gpio/install_gpio_service.sh ist
    ```
 
    기본 계정은 `ist`이므로 인자를 생략해도 됩니다. 필요한 경우 자동으로 sudo를
@@ -94,17 +91,17 @@ sudo apt install -y build-essential cmake linux-libc-dev python3-colcon-common-e
 
 4. 처음 `gpio` 그룹이 생성/추가되었다면 호스트에서 다시 로그인하거나
    `newgrp gpio`를 실행합니다. **기존 컨테이너는 생성 당시 supplementary GID를
-   유지하므로 중지·제거한 뒤 다시 생성**해야 합니다. 첫 빌드용 컨테이너가 종료된
-   상태라면 다음과 같이 실행합니다. 소스·빌드 결과는 호스트에 남아 있습니다.
+   유지하므로 중지·제거한 뒤 다시 생성**해야 합니다. 새 배포 컨테이너는 다음과
+   같이 실행합니다. 복사한 `install`은 호스트에 남아 있습니다.
 
    ```bash
-   docker rm ist_drive
    cd /home/ist/ist_drive
    ./run.sh release
    ```
 
    이미 실행 중인 컨테이너를 교체할 때는 사용 중인 노드를 정상 종료한 뒤
-   `docker stop ist_drive`, `docker rm ist_drive` 순서로 진행합니다.
+   `docker stop <컨테이너명>`, `docker rm <컨테이너명>` 순서로 진행합니다.
+   컨테이너명은 개발 `ist_drive_develop_humble`, 배포 `ist_drive_release_humble`입니다.
    `run.sh`는 `/dev`, `/run/lock` 및 호스트의 gpio GID를 전달합니다.
 
 ## 서비스 파일 내용과 부팅 순서
@@ -176,11 +173,13 @@ ros2 launch ist_gpio gpio_launch.py
 통합 `ros2 launch ist_drive_bringup drive.launch.py`와 `./run.sh release`는 기본으로
 GPIO 노드도 실행합니다. GPIO를 끄려면 launch에 `enable_gpio:=false`, 또는
 컨테이너 생성 시 `ENABLE_GPIO=false ./run.sh release`를 사용합니다.
-`./run.sh joy-test`는 모터와 GPIO를 모두 끕니다. 통합 실행 중에는 단독 GPIO 노드를
+`ENABLE_MOTOR=false ENABLE_GPIO=false ./run.sh release`는 모터와 GPIO를 모두 끕니다.
+`./run.sh develop`은 셸만 열며 자동 빌드·launch를 실행하지 않습니다. 통합 실행 중에는 단독 GPIO 노드를
 중복 실행하지 않습니다. 서비스 준비가 끝나지 않으면 GPIO 노드가 오류를 내고
 launch가 2초 후 재시도합니다.
 
-다른 컨테이너 셸(`docker exec -it ist_drive bash`)에서 ON/OFF를 보냅니다.
+다른 개발 컨테이너 셸(`docker exec -it ist_drive_develop_humble bash`)에서 ON/OFF를
+보냅니다. 배포 실행 중이라면 컨테이너명을 `ist_drive_release_humble`로 사용합니다.
 
 ```bash
 ros2 topic pub --once /ist_robotics/gpio/led_1 std_msgs/msg/Bool '{data: true}'

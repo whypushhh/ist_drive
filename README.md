@@ -1,6 +1,6 @@
 # ist_drive
 
-라즈베리파이의 `ist` 계정에서 `./build.sh`로 이미지를 빌드합니다. 두 실행 방식 모두 호스트의 프로젝트를 컨테이너의 `/home/ist/ist_drive`에 연결합니다.
+로컬에서 빌드한 `install`을 라즈베리파이의 `/home/ist/ist_drive/install`에 복사하여 실행합니다. 실행 환경에는 `ist_drive:humble` 이미지가 필요합니다. 이미지 준비용 스크립트는 `./build.sh`이며, `run.sh`는 이미지나 ROS 패키지를 자동 빌드하지 않습니다. 두 실행 방식 모두 호스트의 프로젝트를 컨테이너의 `/home/ist/ist_drive`에 연결합니다.
 
 `src`·`build`·`install`·`log`는 호스트와 컨테이너에서 같은 디렉터리를 공유합니다. `run.sh`는 호스트 시간대도 전달하므로 한국 시간인 호스트에서는 컨테이너도 KST로 표시합니다. Linux에서는 `/etc/localtime`과 존재하는 `/etc/timezone`을 읽기 전용으로 연결합니다. 기존 컨테이너에는 생성 시의 환경·마운트가 남으므로 새 실행 설정은 컨테이너를 다시 만들 때 적용됩니다.
 
@@ -10,12 +10,29 @@
 
 | 호스트 명령 | 컨테이너 동작 |
 |---|---|
-| `./run.sh develop` | 대화형 Bash 셸을 엽니다. 필요한 시점에 직접 빌드하고 실행합니다. |
-| `./run.sh release` | 백그라운드에서 증분 빌드 후 수신기·모드 제어·GPIO 릴레이 노드를 실행합니다. 재시작 정책은 `unless-stopped`입니다. |
+| `./run.sh develop` | `ist_drive_develop_humble` 컨테이너의 대화형 Bash 셸을 엽니다. 자동 빌드·launch 없이 필요한 시점에 직접 실행합니다. |
+| `./run.sh release` | `ist_drive_release_humble` 컨테이너를 백그라운드로 시작하여 전달받은 `install`에서 수신기·모드 제어·GPIO 릴레이 노드를 실행합니다. 자동 빌드 없이 launch만 수행하며 재시작 정책은 `unless-stopped`입니다. |
 | `ENABLE_MOTOR=true ./run.sh release` | 같은 배포 구성에서 RS485 모터 노드까지 실행합니다. |
 | `ENABLE_GPIO=false ./run.sh release` | GPIO 없이 실행합니다. |
 
-인자를 생략하면 `main`, `release`, `release-*`, `release_*`, `release/*` 브랜치와 태그로 체크아웃한 detached HEAD는 배포 모드로, 그 외에는 개발 모드로 시작합니다. 컨테이너 이름은 `ist_drive`입니다. 배포 로그는 `docker logs -f ist_drive`, 실행 중인 컨테이너의 셸은 `docker exec -it ist_drive bash`로 엽니다.
+인자를 생략한 `./run.sh`는 브랜치와 관계없이 `develop`입니다. 자동 launch는
+`./run.sh release`로 실행할 때만 수행합니다. Farmily와 같이 `BUILD_TYPE`을
+컨테이너에 전달하며, `entrypoint.sh`도 `release`일 때만 준비된 `install`을 불러와
+launch합니다. 자동 빌드는 어느 모드에서도 수행하지 않습니다.
+`install/local_setup.bash`가 없으면 복사 안내와 함께 종료하며 빌드를 시도하지 않습니다.
+개발 모드는 `/bin/bash`를 entrypoint로 지정합니다. 기존 `joy-test`, `drive` 별칭은
+사용하지 않습니다. 수신기·컨트롤러만 자동 실행하려면
+`ENABLE_MOTOR=false ENABLE_GPIO=false ./run.sh release`를 사용합니다.
+
+배포 로그는 `docker logs -f ist_drive_release_humble`, 개발 셸 추가 접속은
+`docker exec -it ist_drive_develop_humble bash`, 배포 셸 접속은
+`docker exec -it ist_drive_release_humble bash`입니다. 종료된 컨테이너는 개발 모드에서
+`docker start -ai ist_drive_develop_humble`, 배포 모드에서
+`docker start ist_drive_release_humble`로 다시 시작합니다.
+
+이전 이름인 `ist_drive` 컨테이너는 자동으로 변경·중지되지 않습니다. 기존 컨테이너가
+실행 중이라면 `docker stop ist_drive` 후 새 모드로 시작합니다. 개발 작업으로 전환할
+때 배포 노드도 멈추려면 먼저 `docker stop ist_drive_release_humble`을 실행합니다.
 
 ### RadioLink 수신기 단독 테스트
 
@@ -27,7 +44,7 @@ source install/local_setup.bash
 ros2 launch radiolink_joy radiolink_joy.launch.py sbus_port:=/dev/ttyJoy
 ```
 
-`sbus_port`를 생략하면 `src/radiolink_joy/config/radiolink.yaml`의 포트(기본 `/dev/ttyUSB0`)를 사용합니다. 다른 터미널에서 `docker exec -it ist_drive bash`로 접속한 다음 `ros2 topic echo /ist_robotics/joy/channels`로 8개 채널 값을 확인합니다.
+`sbus_port`를 생략하면 `src/radiolink_joy/config/radiolink.yaml`의 포트(기본 `/dev/ttyUSB0`)를 사용합니다. 다른 터미널에서 `docker exec -it ist_drive_develop_humble bash`로 접속한 다음 `ros2 topic echo /ist_robotics/joy/channels`로 8개 채널 값을 확인합니다.
 
 ### 통합 실행
 

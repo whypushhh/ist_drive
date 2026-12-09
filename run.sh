@@ -3,28 +3,12 @@ set -euo pipefail
 
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 workspace=/home/ist/ist_drive
-mode="${1:-}"
+mode="${1:-develop}"
 motor="${ENABLE_MOTOR:-false}"
 gpio="${ENABLE_GPIO:-true}"
 
-if [[ -z "$mode" ]]; then
-    # Release branches and detached release tags use the unattended launch.
-    branch="$(git -C "$root" symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
-    case "$branch" in
-        main|release|release[-_/]*) mode=release ;;
-        '') if git -C "$root" describe --tags --exact-match HEAD >/dev/null 2>&1; then
-                mode=release
-            else
-                mode=develop
-            fi ;;
-        *) mode=develop ;;
-    esac
-fi
-
 case "$mode" in
     develop|release) ;;
-    joy-test) mode=release; motor=false; gpio=false ;;  # Existing receiver-only command
-    drive) mode=release; motor=true ;;
     *) echo 'Usage: ./run.sh [develop|release]' >&2; exit 2 ;;
 esac
 if [[ $# -gt 1 ]]; then echo 'Usage: ./run.sh [develop|release]' >&2; exit 2; fi
@@ -37,14 +21,21 @@ if [[ "$gpio" != true && "$gpio" != false ]]; then
     exit 2
 fi
 
-if docker container inspect ist_drive >/dev/null 2>&1; then
-    echo 'Container ist_drive already exists. Reuse it with docker start (develop: docker start -ai).' >&2
-    echo 'To use a different image or mode, stop and remove that container before running this script.' >&2
+container="ist_drive_${mode}_humble"
+if docker container inspect "$container" >/dev/null 2>&1; then
+    echo "Container $container already exists." >&2
+    if [[ "$mode" == develop ]]; then
+        echo "Reuse it with: docker start -ai $container" >&2
+    else
+        echo "Reuse it with: docker start $container" >&2
+    fi
+    echo 'To use a different image or settings, stop and remove that container before running this script.' >&2
     exit 1
 fi
 
-args=(--name ist_drive --hostname "$(hostname)" --privileged --network host --ipc host
+args=(--name "$container" --hostname "$(hostname)" --privileged --network host --ipc host
       --workdir "$workspace" --volume "$root:$workspace" --volume /dev:/dev
+      --env "BUILD_TYPE=$mode"
       --env "ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-28}" --env "SBUS_PORT=${SBUS_PORT:-}"
       --env "MOTOR_PORT=${MOTOR_PORT:-}" --env "ENABLE_MOTOR=$motor"
       --env "ENABLE_GPIO=$gpio")
@@ -81,9 +72,10 @@ for dev in /dev/ttyUSB* /dev/ttyACM* "${SBUS_PORT:-}" "${MOTOR_PORT:-}"; do
 done
 
 if [[ "$mode" == develop ]]; then
-    exec docker run -it "${args[@]}" ist_drive:humble
+    # Explicit Bash entrypoint: development never builds or launches automatically.
+    exec docker run -it "${args[@]}" --entrypoint /bin/bash ist_drive:humble
 fi
 
 docker run -d --restart unless-stopped "${args[@]}" \
-    --entrypoint "$workspace/entrypoint.sh" ist_drive:humble
-echo "Started ist_drive (release, enable_motor=$motor, enable_gpio=$gpio). Follow with: docker logs -f ist_drive"
+    --entrypoint "$workspace/entrypoint.sh" ist_drive:humble bash
+echo "Started $container (release, enable_motor=$motor, enable_gpio=$gpio). Follow with: docker logs -f $container"
