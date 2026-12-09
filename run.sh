@@ -5,6 +5,7 @@ root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 workspace=/home/ist/ist_drive
 mode="${1:-}"
 motor="${ENABLE_MOTOR:-false}"
+gpio="${ENABLE_GPIO:-true}"
 
 if [[ -z "$mode" ]]; then
     # Release branches and detached release tags use the unattended launch.
@@ -22,13 +23,17 @@ fi
 
 case "$mode" in
     develop|release) ;;
-    joy-test) mode=release; motor=false ;;  # Existing receiver-only command
+    joy-test) mode=release; motor=false; gpio=false ;;  # Existing receiver-only command
     drive) mode=release; motor=true ;;
     *) echo 'Usage: ./run.sh [develop|release]' >&2; exit 2 ;;
 esac
 if [[ $# -gt 1 ]]; then echo 'Usage: ./run.sh [develop|release]' >&2; exit 2; fi
 if [[ "$motor" != true && "$motor" != false ]]; then
     echo 'ENABLE_MOTOR must be true or false.' >&2
+    exit 2
+fi
+if [[ "$gpio" != true && "$gpio" != false ]]; then
+    echo 'ENABLE_GPIO must be true or false.' >&2
     exit 2
 fi
 
@@ -41,7 +46,8 @@ fi
 args=(--name ist_drive --hostname "$(hostname)" --privileged --network host --ipc host
       --workdir "$workspace" --volume "$root:$workspace" --volume /dev:/dev
       --env "ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-28}" --env "SBUS_PORT=${SBUS_PORT:-}"
-      --env "MOTOR_PORT=${MOTOR_PORT:-}" --env "ENABLE_MOTOR=$motor")
+      --env "MOTOR_PORT=${MOTOR_PORT:-}" --env "ENABLE_MOTOR=$motor"
+      --env "ENABLE_GPIO=$gpio")
 # Share the host timezone as well as its clock. Docker images otherwise use UTC.
 host_timezone="${TZ:-}"
 if [[ -z "$host_timezone" ]]; then
@@ -80,4 +86,4 @@ fi
 
 docker run -d --restart unless-stopped "${args[@]}" \
     --entrypoint "$workspace/entrypoint.sh" ist_drive:humble
-echo "Started ist_drive (release, enable_motor=$motor). Follow with: docker logs -f ist_drive"
+echo "Started ist_drive (release, enable_motor=$motor, enable_gpio=$gpio). Follow with: docker logs -f ist_drive"

@@ -11,8 +11,9 @@
 | 호스트 명령 | 컨테이너 동작 |
 |---|---|
 | `./run.sh develop` | 대화형 Bash 셸을 엽니다. 필요한 시점에 직접 빌드하고 실행합니다. |
-| `./run.sh release` | 백그라운드에서 증분 빌드 후 수신기와 모드 제어 노드를 실행합니다. 재시작 정책은 `unless-stopped`입니다. |
+| `./run.sh release` | 백그라운드에서 증분 빌드 후 수신기·모드 제어·GPIO 릴레이 노드를 실행합니다. 재시작 정책은 `unless-stopped`입니다. |
 | `ENABLE_MOTOR=true ./run.sh release` | 같은 배포 구성에서 RS485 모터 노드까지 실행합니다. |
+| `ENABLE_GPIO=false ./run.sh release` | GPIO 없이 실행합니다. |
 
 인자를 생략하면 `main`, `release`, `release-*`, `release_*`, `release/*` 브랜치와 태그로 체크아웃한 detached HEAD는 배포 모드로, 그 외에는 개발 모드로 시작합니다. 컨테이너 이름은 `ist_drive`입니다. 배포 로그는 `docker logs -f ist_drive`, 실행 중인 컨테이너의 셸은 `docker exec -it ist_drive bash`로 엽니다.
 
@@ -30,7 +31,9 @@ ros2 launch radiolink_joy radiolink_joy.launch.py sbus_port:=/dev/ttyJoy
 
 ### 통합 실행
 
-개발 셸에서 전체를 빌드한 뒤 수신기와 모드 컨트롤러를 함께 실행합니다.
+개발 셸에서 전체를 빌드한 뒤 수신기·모드 컨트롤러·GPIO 릴레이를 함께 실행합니다.
+GPIO는 먼저 아래 호스트 서비스를 설치해야 합니다. GPIO 없이 실행하려면
+`enable_gpio:=false`를 추가합니다.
 
 ```bash
 colcon build --parallel-workers 2 --cmake-args -DCMAKE_BUILD_TYPE=Release -DAMENT_CMAKE_SYMLINK_INSTALL=OFF
@@ -39,6 +42,20 @@ ros2 launch ist_drive_bringup drive.launch.py sbus_port:=/dev/ttyJoy
 ```
 
 모터까지 함께 실행할 때는 `enable_motor:=true`를 추가합니다. 모드 컨트롤러 설정은 `src/ist_drive_controller/config/controller.yaml`, 모터 설정은 `src/mobile_rs485/config/motor.yaml`에서 관리합니다.
+
+### J24/J25 GPIO 릴레이
+
+`ist_gpio`는 Raspberry Pi 5에서 J24(GPIO16, 기존 K1/부저)와 J25(GPIO20, 기존
+K2/브레이크)만 제어합니다. `/ist_robotics/gpio/led_1`, `/ist_robotics/gpio/led_2`에
+`std_msgs/msg/Bool`을 보내며 `true=ON`, `false=OFF`입니다. 시작·정상 종료 시
+두 출력은 OFF입니다. 모터의 `motor/brake` 요청과 연결하지 않습니다.
+
+빌드 후 라즈베리파이 **호스트**에서
+`bash /home/ist/ist_drive/src/ist_gpio/scripts/install_gpio_service.sh ist`를 실행합니다.
+서비스 파일은 `/etc/systemd/system/ist-gpio-setup.service`에 생성되며,
+`active (exited)`가 정상입니다. GPIO 그룹을 처음 추가한 뒤에는 컨테이너를 다시
+생성해야 합니다. apt 의존성, 서비스 전체 내용, Docker 부팅 순서와 토픽 시험은
+[ist_gpio 설치 안내](src/ist_gpio/README.md)를 참고합니다.
 
 ### RadioLink 발행과 수신 감시
 
@@ -142,7 +159,7 @@ ros2 service call /ist_robotics/cmd/servo_control ist_drive_interfaces/srv/Servo
 ros2 service call /ist_robotics/cmd/servo_control ist_drive_interfaces/srv/ServoControl '{node_id: 0, mode: true}'
 ```
 
-`/ist_robotics/motor/brake`는 reliable/transient-local Bool입니다. **true=브레이크 요청, false=해제 요청**이며 전기적 HIGH/LOW 의미가 아닙니다. 초기화 중·고장·전체 비활성화 시 true, 정상 초기화 완료·정상 활성화 시 false를 발행합니다. 일반 조이스틱 0 명령은 소프트웨어 감속과 RS485 STOP으로 처리합니다. MCU heartbeat와 GPIO 구동 노드는 추가하지 않았습니다.
+`/ist_robotics/motor/brake`는 reliable/transient-local Bool입니다. **true=브레이크 요청, false=해제 요청**이며 전기적 HIGH/LOW 의미가 아닙니다. 초기화 중·고장·전체 비활성화 시 true, 정상 초기화 완료·정상 활성화 시 false를 발행합니다. 일반 조이스틱 0 명령은 소프트웨어 감속과 RS485 STOP으로 처리합니다. MCU heartbeat는 사용하지 않으며, `ist_gpio`의 두 LED 릴레이는 이 브레이크 요청과 연결하지 않습니다.
 
 현재 `external_brake_enabled: false`는 아직 GPIO 배선이 없는 구성이며 0x0007=2(RS485 제어)를 사용합니다. GPIO 하드웨어 연결 후 true로 바꾸면 0x0007=0(단자+RS485, 단자 우선)으로 설정합니다. 이때 F/R 단자도 우선권을 가지므로 실제 배선과 방향 동작을 함께 확인해야 합니다. 기본 `brk_active_level: 0`은 BL80R BRK-GND 연결 시 제동인 NPN 입력에 해당합니다(매뉴얼 2~3쪽). GPIO 전압을 BRK에 직접 연결하는 것으로 가정하지 않으며, 적절한 인터페이스 회로는 별도 작업입니다.
 

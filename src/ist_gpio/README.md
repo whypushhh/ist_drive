@@ -1,0 +1,205 @@
+# ist_gpio
+
+`rdv_farmily/src/farmily_gpio`에서 GPIO 릴레이 부분을 가져온 ROS 2 Humble C++
+패키지입니다. Raspberry Pi 5의 `pinctrl-rp1`과 Linux GPIO character device v2를
+사용합니다. `src`, `include`, `config`, `launch`, `scripts` 구조를 유지합니다.
+
+| 보드 커넥터 | 기존 Farmily 출력 | BCM GPIO | 구독 토픽 | 타입 |
+|---|---|---|---|---|
+| J24 | K1 / 부저 | 16 | `/ist_robotics/gpio/led_1` | `std_msgs/msg/Bool` |
+| J25 | K2 / 브레이크 | 20 | `/ist_robotics/gpio/led_2` | `std_msgs/msg/Bool` |
+
+J24/J25는 보드 커넥터 이름이며 라즈베리파이의 GPIO24/25가 아닙니다.
+두 출력 모두 `true=릴레이 ON`, `false=릴레이 OFF`입니다. 기본 active-high이므로
+ON은 GPIO HIGH입니다. 실제 접점의 열림/닫힘은 NO/NC 배선에 따라 달라집니다.
+
+- 두 토픽은 독립적으로 동작하고 마지막 명령을 유지합니다. 반복 발행은 필요 없습니다.
+- 시작 시 두 출력 OFF, 정상 종료·예외 발생 시 두 출력 OFF를 시도합니다.
+  SIGKILL·전원 단절 때는 소프트웨어 종료 동작을 보장할 수 없습니다.
+- QoS는 reliable/volatile, depth=1입니다. 노드 재시작 시 과거 ON 명령을 재사용하지
+  않으므로, 재시작 후 필요한 상태를 다시 발행합니다. 명령 timeout은 없습니다.
+- GPIO16/20만 요청합니다. K3·PWM·서보·I2C·ADC·수위·리미트·RPM 감시와
+  Farmily 서비스/heartbeat는 포함하지 않습니다. `/ist_robotics/motor/brake`와도
+  연결하지 않습니다. 기존 브레이크 릴레이를 일반 LED 출력으로 사용하는 구성입니다.
+- GPIO 번호·극성은 `config/gpio_params.yaml`에서 관리합니다. GPIO16/20의 중복 없는
+  배치만 허용합니다. 파라미터는 시작 시 읽으며 실행 중 변경은 거부합니다.
+  설치본에 반영하려면 수정 후 재빌드하고 노드를 다시 실행합니다.
+
+## 필수 패키지
+
+**라즈베리파이 호스트**에서 설치합니다. 호스트의 서비스는 ROS 없이 실행됩니다.
+
+```bash
+sudo apt update
+sudo apt install -y python3 util-linux udev passwd coreutils libc-bin sudo systemd
+```
+
+대부분 OS 기본 패키지이며 각각 Python GPIO 탐색, `flock`, `udevadm`,
+`groupadd/usermod`, 파일 설치/권한, `getent`, `sudo`, `systemctl`을 제공합니다.
+PWM을 제거했으므로 `device-tree-compiler`/`dtoverlay`와 I2C 설정은 필요 없습니다.
+GPIO ioctl을 직접 사용하므로 `libgpiod-dev`, `pigpio`, `RPi.GPIO`, `lgpio`도
+이 패키지의 필수 의존성이 아닙니다.
+
+**빌드/ROS 실행 환경**은 기존 `ist_drive:humble` 이미지를 사용합니다. Dockerfile에
+`linux-libc-dev`를 명시했습니다. ROS 2 Humble apt 저장소가 설정된 별도 Ubuntu
+22.04 환경이라면 다음을 설치합니다.
+
+```bash
+sudo apt update
+sudo apt install -y build-essential cmake linux-libc-dev python3-colcon-common-extensions \
+  ros-humble-ament-cmake ros-humble-rclcpp ros-humble-rcl-interfaces \
+  ros-humble-std-msgs ros-humble-ros2launch ros-humble-ros2topic
+```
+
+## 처음 설치하는 순서 (호스트 경로: /home/ist/ist_drive)
+
+1. 호스트에서 위 apt 패키지를 설치하고 이미지를 빌드합니다.
+
+   ```bash
+   cd /home/ist/ist_drive
+   ./build.sh
+   ./run.sh develop
+   ```
+
+2. 열린 **컨테이너 셸**에서 빌드합니다. GPIO 준비 전에도 컴파일은 가능합니다.
+
+   ```bash
+   cd /home/ist/ist_drive
+   colcon build --parallel-workers 2 --cmake-args -DCMAKE_BUILD_TYPE=Release -DAMENT_CMAKE_SYMLINK_INSTALL=OFF
+   exit
+   ```
+
+3. **호스트 셸**에서 서비스 설치 스크립트를 실행합니다. 첨부된 Farmily 설치
+   스크립트를 기반으로 경로·패키지·서비스 이름을 변경하고 PWM 의존성을 제거했습니다.
+
+   ```bash
+   cd /home/ist/ist_drive
+   bash src/ist_gpio/scripts/install_gpio_service.sh ist
+   ```
+
+   기본 계정은 `ist`이므로 인자를 생략해도 됩니다. 필요한 경우 자동으로 sudo를
+   요청합니다. `/etc/systemd/system/ist-gpio-setup.service`를 생성한 뒤
+   `daemon-reload`, `enable`, `start`를 실행합니다. `active (exited)`가 정상입니다.
+   이미 활성화된 서비스는 다시 시작하지 않습니다.
+
+   소스 없이 **install 디렉터리만 복사**한 배포에서는 아래 설치본으로 실행합니다.
+   CPU 아키텍처·ROS 버전·의존성이 맞는 빌드 결과를 사용합니다.
+
+   ```bash
+   bash /home/ist/ist_drive/install/ist_gpio/lib/ist_gpio/install_gpio_service.sh ist
+   ```
+
+   `--merge-install` 빌드에서는 `install/lib/ist_gpio/install_gpio_service.sh`입니다.
+   스크립트가 두 설치 구조를 탐색하여 서비스의 경로를 결정합니다.
+
+4. 처음 `gpio` 그룹이 생성/추가되었다면 호스트에서 다시 로그인하거나
+   `newgrp gpio`를 실행합니다. **기존 컨테이너는 생성 당시 supplementary GID를
+   유지하므로 중지·제거한 뒤 다시 생성**해야 합니다. 첫 빌드용 컨테이너가 종료된
+   상태라면 다음과 같이 실행합니다. 소스·빌드 결과는 호스트에 남아 있습니다.
+
+   ```bash
+   docker rm ist_drive
+   cd /home/ist/ist_drive
+   ./run.sh release
+   ```
+
+   이미 실행 중인 컨테이너를 교체할 때는 사용 중인 노드를 정상 종료한 뒤
+   `docker stop ist_drive`, `docker rm ist_drive` 순서로 진행합니다.
+   `run.sh`는 `/dev`, `/run/lock` 및 호스트의 gpio GID를 전달합니다.
+
+## 서비스 파일 내용과 부팅 순서
+
+일반 colcon 설치의 파일 위치는 **`/etc/systemd/system/ist-gpio-setup.service`**이며
+내용은 다음과 같습니다. 위 설치 스크립트를 사용하면 직접 만들 필요가 없습니다.
+
+```ini
+[Unit]
+Description=Prepare IST Raspberry Pi GPIO permissions for J24/J25 relays
+After=local-fs.target systemd-udev-trigger.service
+Before=systemd-user-sessions.service
+RequiresMountsFor="/home/ist/ist_drive/install/ist_gpio"
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+User=root
+Environment="PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+ExecStart=/bin/bash "/home/ist/ist_drive/install/ist_gpio/lib/ist_gpio/setup_gpio.sh" "ist"
+TimeoutStartSec=60
+
+[Install]
+WantedBy=multi-user.target
+```
+
+직접 저장한 경우 다음을 실행합니다.
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now ist-gpio-setup.service
+systemctl status ist-gpio-setup.service --no-pager
+sudo journalctl -u ist-gpio-setup.service -b --no-pager
+```
+
+이 서비스는 매 부팅에 GPIO 장치·`/run/lock/ist_gpio.lock` 권한과 gpio 그룹을
+준비하는 oneshot입니다. 릴레이를 조작하거나 ROS 노드를 실행하지 않습니다.
+서비스가 사용하는 `install` 경로를 유지해야 합니다. 다른 gpio 프로그램이
+GPIO16/20을 사용 중이면 ROS 노드는 시작을 거부합니다.
+
+현재 release 컨테이너는 Docker의 `unless-stopped` 정책으로 재부팅 후 다시
+시작합니다. GPIO 준비가 Docker보다 먼저 끝나도록 **호스트**에서 다음을 실행합니다.
+이는 Docker 전체의 시작을 GPIO 준비 성공에 종속시킵니다.
+
+```bash
+bash /home/ist/ist_drive/src/ist_gpio/scripts/install_gpio_service.sh ist docker.service
+```
+
+`/etc/systemd/system/docker.service.d/50-ist-gpio.conf`에 다음을 생성합니다.
+이미 실행 중인 Docker/ROS를 재시작하지 않으며 다음 부팅의 순서에 적용됩니다.
+별도 ROS systemd 서비스가 있다면 `docker.service` 대신 그 이름을 전달합니다.
+
+```ini
+[Unit]
+Requires=ist-gpio-setup.service
+After=ist-gpio-setup.service
+```
+
+## 실행과 토픽 시험
+
+GPIO 서비스 준비 후 **컨테이너 셸**에서 단독 실행합니다.
+
+```bash
+source /opt/ros/humble/setup.bash
+source /home/ist/ist_drive/install/local_setup.bash
+ros2 launch ist_gpio gpio_launch.py
+```
+
+통합 `ros2 launch ist_drive_bringup drive.launch.py`와 `./run.sh release`는 기본으로
+GPIO 노드도 실행합니다. GPIO를 끄려면 launch에 `enable_gpio:=false`, 또는
+컨테이너 생성 시 `ENABLE_GPIO=false ./run.sh release`를 사용합니다.
+`./run.sh joy-test`는 모터와 GPIO를 모두 끕니다. 통합 실행 중에는 단독 GPIO 노드를
+중복 실행하지 않습니다. 서비스 준비가 끝나지 않으면 GPIO 노드가 오류를 내고
+launch가 2초 후 재시도합니다.
+
+다른 컨테이너 셸(`docker exec -it ist_drive bash`)에서 ON/OFF를 보냅니다.
+
+```bash
+ros2 topic pub --once /ist_robotics/gpio/led_1 std_msgs/msg/Bool '{data: true}'
+ros2 topic pub --once /ist_robotics/gpio/led_1 std_msgs/msg/Bool '{data: false}'
+ros2 topic pub --once /ist_robotics/gpio/led_2 std_msgs/msg/Bool '{data: true}'
+ros2 topic pub --once /ist_robotics/gpio/led_2 std_msgs/msg/Bool '{data: false}'
+```
+
+launch의 `namespace` 기본값은 `ist_robotics`이고 토픽은 상대 이름 `gpio/led_1`,
+`gpio/led_2`로 구현됩니다. namespace를 변경하면 두 토픽도 함께 이동합니다.
+`ros2 run ist_gpio ist_gpio_node`의 기본 namespace도 `/ist_robotics`입니다.
+
+## 검증
+
+```bash
+colcon test --packages-select ist_gpio --event-handlers console_direct+
+colcon test-result --verbose
+```
+
+하드웨어 경계 시험은 Linux의 open/ioctl/flock을 대체하여 실제 GPIO 없이
+초기 OFF, 독립 출력, 극성, 종료, 쓰기 실패, 핀 충돌, 중복 실행 차단을 확인합니다.
+실물 접점·배선·라즈베리파이 부팅 동작은 대상 장치에서 별도로 확인합니다.

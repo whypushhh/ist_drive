@@ -1,0 +1,18 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>ist_gpio</name>
+  <version>0.1.0</version>
+  <description>Raspberry Pi 5 J24/J25 relay control for IST Robotics.</description>
+  <maintainer email="ist@localhost.localdomain">IST Robotics</maintainer>
+  <license>Apache-2.0</license>
+  <buildtool_depend>ament_cmake</buildtool_depend>
+  <depend>rclcpp</depend>
+  <depend>rcl_interfaces</depend>
+  <depend>std_msgs</depend>
+  <build_depend>linux-kernel-headers</build_depend>
+  <exec_depend>launch</exec_depend>
+  <exec_depend>launch_ros</exec_depend>
+  <exec_depend>ros2launch</exec_depend>
+  <exec_depend>python3</exec_depend>
+  <export><build_type>ament_cmake</build_type></export>
+</package>

@@ -20,7 +20,7 @@ WORKDIR /home/ist
 RUN sudo apt-get update \
     && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         neovim git wget curl tar unzip tree xz-utils udev tmux htop ripgrep universal-ctags \
-        build-essential cmake g++ gdb autoconf libtool pkg-config libspdlog-dev \
+        build-essential linux-libc-dev cmake g++ gdb autoconf libtool pkg-config libspdlog-dev \
         iputils-ping net-tools iproute2 usbutils can-utils vmtouch dfu-util libserial-dev \
         lsb-release gnupg2 software-properties-common \
         python3-pip python3-venv python3-serial python3-can python3-gpiozero python3-lgpio \

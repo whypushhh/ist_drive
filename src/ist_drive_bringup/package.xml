@@ -12,5 +12,6 @@
   <exec_depend>mobile_rs485</exec_depend>
   <exec_depend>radiolink_joy</exec_depend>
   <exec_depend>ist_drive_controller</exec_depend>
+  <exec_depend>ist_gpio</exec_depend>
   <export><build_type>ament_cmake</build_type></export>
 </package>
