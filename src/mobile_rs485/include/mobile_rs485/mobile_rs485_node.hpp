@@ -91,9 +91,12 @@ private:
     std::array<float, 4> profiled_wheel_rpms_{};
     SteadyTime profile_time_{};
     std::array<SteadyTime, 4> last_write_time_{};
-    SteadyTime last_request_{}, last_speed_batch_{}, read_ready_{};
+    SteadyTime last_request_{}, last_speed_batch_{};
     SteadyTime zero_command_since_{};  // Protected by state_mutex_.
-    SteadyTime feedback_deadline_{}, next_feedback_{}, next_alarm_{};
+    // Each RPM reply refreshes only its own drive; direction changes cannot defer reads.
+    static constexpr int FEEDBACK_TIMEOUT_MS = 1500;
+    std::array<SteadyTime, 4> feedback_deadlines_{};
+    SteadyTime next_feedback_{}, next_alarm_{};
     std::array<float, 4> expected_motion_rpm_{};
     std::array<SteadyTime, 4> motion_missing_since_{};
     uint64_t transactions_{0}, transaction_failures_{0};

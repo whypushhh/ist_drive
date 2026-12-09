@@ -126,7 +126,7 @@ MobileRS485Node::MobileRS485Node()
     // init 완료 후 watchdog 타이머 리셋 (init 시간만큼 경과하여 즉시 watchdog 발동 방지)
     last_cmd_vel_time_ = steady_clock_.now();
     profile_time_ = std::chrono::steady_clock::now();
-    feedback_deadline_ = profile_time_ + std::chrono::milliseconds(1500);
+    feedback_deadlines_.fill(profile_time_ + std::chrono::milliseconds(FEEDBACK_TIMEOUT_MS));
 
     cmd_timer_ = this->create_wall_timer(
         std::chrono::milliseconds(20),
@@ -189,8 +189,8 @@ void MobileRS485Node::load_parameters()
         (brk_active_level_ != 0 && brk_active_level_ != 1) ||
         response_timeout_ms_ < 30 || response_timeout_ms_ > 1000)
         throw std::invalid_argument("Invalid BL80R baud, BRK level or response timeout");
-    accel_time_ms_ = declare_parameter<int>("accel_time_ms", 200);
-    decel_time_ms_ = declare_parameter<int>("decel_time_ms", 200);
+    accel_time_ms_ = declare_parameter<int>("accel_time_ms", 50);
+    decel_time_ms_ = declare_parameter<int>("decel_time_ms", 50);
     profile_accel_rpm_s_ = declare_parameter<double>("profile_accel_rpm_s", 125.0);
     profile_decel_rpm_s_ = declare_parameter<double>("profile_decel_rpm_s", profile_accel_rpm_s_);
     profile_stop_decel_rpm_s_ = declare_parameter<double>("profile_stop_decel_rpm_s", 150.0);
@@ -548,16 +548,22 @@ bool MobileRS485Node::brake_for_latest_stop()
 
 bool MobileRS485Node::write_direction(size_t wheel, uint16_t direction)
 {
+    const auto previous = last_direction_[wheel];
     const bool ok = modbus_write(slave_addrs_[wheel], REG_DIRECTION, direction);
     direction_unconfirmed_[wheel] = !ok;
-    if (ok) last_direction_[wheel] = direction;
-    feedback_index_ = 0; // Do not combine feedback from before and after a direction change.
+    if (ok) {
+        last_direction_[wheel] = direction;
+        // Allow a newly started/reversed drive time to move, without suppressing RPM reads.
+        if (previous != direction) motion_missing_since_[wheel] = SteadyTime{};
+    }
+    // Keep the round-robin cursor: RPM samples already use the direction at read time.
+    // Resetting it on every DIR write can indefinitely starve the later addresses.
     // A fully acknowledged STOP ends the preceding running interval. Repeated
     // intentional disable/enable must not look like a lost-feedback motion fault.
     if (std::all_of(last_direction_.begin(), last_direction_.end(), [](uint16_t d) { return d == DIR_STOP; }) &&
         std::none_of(direction_unconfirmed_.begin(), direction_unconfirmed_.end(), [](bool x) { return x; }))
-        feedback_deadline_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
-    read_ready_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(150);
+        feedback_deadlines_.fill(std::chrono::steady_clock::now() +
+                                 std::chrono::milliseconds(FEEDBACK_TIMEOUT_MS));
     return ok;
 }
 
@@ -566,13 +572,22 @@ void MobileRS485Node::publish_feedback()
     if (stopped_) return;
 
     const auto now = std::chrono::steady_clock::now();
-    if (now < read_ready_) {
-        // Never let repeated sign changes silently starve the fault monitor.
-        if (now > feedback_deadline_) {
-            handle_rs485_failure("모터 구동 중 피드백 읽기 유예 1500ms 초과");
+    const bool running = std::any_of(last_direction_.begin(), last_direction_.end(),
+                                     [](uint16_t d) { return d != DIR_STOP; }) ||
+        std::any_of(direction_unconfirmed_.begin(), direction_unconfirmed_.end(), [](bool x) { return x; });
+    if (running) {
+        for (size_t i = 0; i < feedback_deadlines_.size(); ++i) {
+            if (now <= feedback_deadlines_[i]) continue;
+            const auto overdue = std::chrono::duration_cast<std::chrono::milliseconds>(
+                now - feedback_deadlines_[i]).count();
+            handle_rs485_failure("모터 RPM 피드백 1500ms 초과 addr=" + std::to_string(slave_addrs_[i]) +
+                " overdue_ms=" + std::to_string(overdue) +
+                " bus_failures=" + std::to_string(transaction_failures_));
+            return;
         }
-        return;
     }
+    // transact() already enforces per-drive write recovery and bus request spacing.
+    // A global 150 ms delay after every DIR write can starve reads on a healthy bus.
     // At most ONE read transaction per bus callback. Spread alarm reads over
     // the four drives (~2s total), instead of delaying control with eight reads.
     if (feedback_index_ == 0 && now >= next_alarm_) {
@@ -600,8 +615,25 @@ void MobileRS485Node::publish_feedback()
     uint16_t raw = 0;
     const bool fresh = modbus_read(slave_addrs_[i], REG_FEEDBACK_SPEED, raw);
     if (fresh) {
+        const auto sampled = std::chrono::steady_clock::now();
+        feedback_deadlines_[i] = sampled + std::chrono::milliseconds(FEEDBACK_TIMEOUT_MS);
         pending_feedback_[i] = raw / static_cast<float>(gear_ratio_) *
             direction_to_feedback_sign(last_direction_[i], reverse_install_[i]);
+        // Check this sample against the command for this drive now, not commands
+        // from the end of a multi-drive round that may span direction changes.
+        const bool expected_motion = expected_motion_rpm_[i] >= 8.0f;
+        if (!expected_motion || std::abs(pending_feedback_[i]) >= 1.0f) {
+            motion_missing_since_[i] = SteadyTime{};
+        } else {
+            if (motion_missing_since_[i] == SteadyTime{}) motion_missing_since_[i] = sampled;
+            if (sampled - motion_missing_since_[i] >= std::chrono::milliseconds(1000)) {
+                RCLCPP_ERROR(get_logger(), "Motion mismatch addr=%u target_wheel_rpm=%.2f feedback_wheel_rpm=%.2f; stopping ALL wheels",
+                    slave_addrs_[i], expected_motion_rpm_[i], pending_feedback_[i]);
+                handle_rs485_failure("모터 구동 불일치 addr=" + std::to_string(slave_addrs_[i]) +
+                    ": 구동 명령 중 RPM=0 지속");
+                return;
+            }
+        }
         if (++feedback_index_ < 4) return;
     }
     feedback_index_ = 0;
@@ -609,7 +641,6 @@ void MobileRS485Node::publish_feedback()
     if (fresh) {
         have_feedback_ = true;
         rs485_consec_fail_ = 0;  // 성공 시 카운터 초기화
-        feedback_deadline_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
         std::lock_guard<std::mutex> lock(state_mutex_);
         feedback_wheel_rpms_ = wheel_rpms;
     } else {
@@ -631,29 +662,6 @@ void MobileRS485Node::publish_feedback()
         std_msgs::msg::Float32MultiArray wheel_msg;
         wheel_msg.data.assign(wheel_rpms.begin(), wheel_rpms.end());
         pub_rpm_array_->publish(wheel_msg);
-    }
-
-    // ACK confirms transport, not motion. A drive may ACK but fail to run.
-    // This is a fault monitor only: it never scales or delays normal targets.
-    // Ignore intentional zero/low-speed wheel targets,
-    // and allow transient startup/reversal zeros. Never count cached feedback.
-    if (fresh && !stopped_) {
-        const auto sampled = std::chrono::steady_clock::now();
-        for (size_t i = 0; i < 4; ++i) {
-            const bool expected_motion = expected_motion_rpm_[i] >= 8.0f;
-            if (!expected_motion || std::abs(wheel_rpms[i]) >= 1.0f) {
-                motion_missing_since_[i] = SteadyTime{};
-                continue;
-            }
-            if (motion_missing_since_[i] == SteadyTime{}) motion_missing_since_[i] = sampled;
-            if (sampled - motion_missing_since_[i] >= std::chrono::milliseconds(1000)) {
-                RCLCPP_ERROR(get_logger(), "Motion mismatch addr=%u target_wheel_rpm=%.2f feedback_wheel_rpm=%.2f; stopping ALL wheels",
-                    slave_addrs_[i], expected_motion_rpm_[i], wheel_rpms[i]);
-                handle_rs485_failure("모터 구동 불일치 addr=" + std::to_string(slave_addrs_[i]) +
-                    ": 구동 명령 중 RPM=0 지속");
-                return;
-            }
-        }
     }
 
 }
@@ -792,7 +800,7 @@ void MobileRS485Node::handle_rs485_failure(const std::string& reason)
     publish_brake(true); // Independent BRK request before potentially blocking bus writes.
 
     RCLCPP_FATAL(this->get_logger(),
-        "%s — RS485 브레이크 명령", reason.c_str());
+        "%s — RS485 브레이크 명령; 주행 차단 유지, 점검 후 노드 재시작 필요", reason.c_str());
 
 
     std_msgs::msg::String err;

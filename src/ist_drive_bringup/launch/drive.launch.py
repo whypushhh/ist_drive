@@ -18,9 +18,9 @@ def include_package(package, *, condition=None, **arguments):
 def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument('namespace', default_value='ist_robotics'),
-        DeclareLaunchArgument('enable_motor', default_value='false', choices=['true', 'false']),
-        DeclareLaunchArgument('sbus_port', default_value=''),
-        DeclareLaunchArgument('motor_port', default_value=''),
+        DeclareLaunchArgument('enable_motor', default_value='true', choices=['true', 'false']),
+        DeclareLaunchArgument('sbus_port', default_value='/dev/ttyJoy'),
+        DeclareLaunchArgument('motor_port', default_value='/dev/ttyRS485'),
         include_package('radiolink_joy', sbus_port=LaunchConfiguration('sbus_port')),
         include_package('ist_drive_controller'),
         include_package('mobile_rs485', motor_port=LaunchConfiguration('motor_port'),

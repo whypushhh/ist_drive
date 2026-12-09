@@ -1,6 +1,6 @@
 /**/radiolink_joy:
   ros__parameters:
-    port: /dev/ttyUSB0  # 수신기만 연결한 첫 시험용. 두 어댑터 사용 시 by-id 또는 by-path 지정.
+    port: /dev/ttyRC  # 수신기만 연결한 첫 시험용. 두 어댑터 사용 시 by-id 또는 by-path 지정.
     signal_timeout_ms: 250  # 유효 프레임 단절 시 stop/SWA=false로 전환
     # T8FB BT Mode 2, CH1~CH8 기준
     forward_channel: 2
@@ -17,5 +17,5 @@
     swa_up_is_low: true    # 위 true, 아래 false
     invert_vrb: false
     deadzone: 0.05
-    max_linear_mps: 0.5
+    max_linear_mps: 1.5
     max_angular_radps: 1.0

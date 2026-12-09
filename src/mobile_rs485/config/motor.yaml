@@ -14,9 +14,9 @@
     external_brake_enabled: false  # true only after GPIO/BRK wiring is installed
     brk_active_level: 0  # BL80R BRK low=engaged; topic Bool is logical, not GPIO voltage
     response_timeout_ms: 100
-    accel_time_ms: 200
-    decel_time_ms: 200
-    profile_accel_rpm_s: 150.0
+    accel_time_ms: 100
+    decel_time_ms: 100
+    profile_accel_rpm_s: 250.0
     profile_decel_rpm_s: 300.0
     profile_stop_decel_rpm_s: 150.0
     stop_confirm_ms: 40
