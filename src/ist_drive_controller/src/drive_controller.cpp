@@ -3,6 +3,7 @@
 #include <geometry_msgs/msg/twist.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <std_msgs/msg/empty.hpp>
+#include <std_msgs/msg/bool.hpp>
 #include <std_msgs/msg/string.hpp>
 
 namespace ist_drive_controller {
@@ -16,6 +17,7 @@ public:
     {
         output_ = create_publisher<Twist>("cmd_vel", 1);
         mode_ = create_publisher<String>("mode", rclcpp::QoS(1).transient_local());
+        health_ = create_publisher<std_msgs::msg::Bool>("health/controller", rclcpp::QoS(1).reliable());
         radio_ = create_subscription<String>("joy/requested_mode", rclcpp::QoS(1).reliable().transient_local(), [this](String::ConstSharedPtr msg) {
             if (selector_.request(parse_mode(msg->data), Clock::now())) publish_transition();
         });
@@ -28,6 +30,8 @@ public:
         publish_transition();
         timer_ = create_wall_timer(std::chrono::milliseconds(20), [this] {
             const auto now = Clock::now();
+            // LED liveness is independent of radio/command availability.
+            report_health(now);
             if (selector_.expire_radio(now)) {
                 publish_transition();
                 return;
@@ -41,6 +45,16 @@ public:
     }
 
 private:
+    void report_health(Time now)
+    {
+        if (now - last_health_publish_ >= std::chrono::milliseconds(200)) {
+            std_msgs::msg::Bool message;
+            message.data = true;  // A running control loop is ready, including radio-off stop.
+            health_->publish(message);
+            last_health_publish_ = now;
+        }
+    }
+
     std::chrono::milliseconds timeout(const char* key, int default_ms)
     {
         const int ms = declare_parameter<int>(key, default_ms);
@@ -71,6 +85,8 @@ private:
     DriveSelector selector_;
     rclcpp::Publisher<Twist>::SharedPtr output_;
     rclcpp::Publisher<String>::SharedPtr mode_;
+    rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr health_;
+    Time last_health_publish_{};
     rclcpp::Subscription<Twist>::SharedPtr joy_, nav_;
     rclcpp::Subscription<String>::SharedPtr radio_;
     rclcpp::Subscription<std_msgs::msg::Empty>::SharedPtr heartbeat_;

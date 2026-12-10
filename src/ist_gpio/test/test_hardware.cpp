@@ -92,16 +92,20 @@ int main() {
               "Wrong relay mapping");
       require(requested.config.flags == GPIO_V2_LINE_FLAG_OUTPUT && requested.config.num_attrs == 1 &&
               requested.config.attrs[0].attr.id == GPIO_V2_LINE_ATTR_ID_OUTPUT_VALUES &&
-              requested.config.attrs[0].attr.values == 0 && requested.config.attrs[0].mask == 3,
-              "Relays must start OFF in the output request");
-      hardware.setRelay(0, true);
+              requested.config.attrs[0].attr.values == 1 && requested.config.attrs[0].mask == 3,
+              "Must start yellow ON / green OFF in the output request");
+      hardware.setRelay(0, false);
       hardware.setRelay(1, true);
-      hardware.setRelay(0, false);
-      hardware.setRelay(0, false);
-      require(writes == std::vector<std::uint64_t>({1, 3, 2}), "Independent/duplicate commands failed");
+      hardware.setRelay(0, true);
+      hardware.setRelay(0, true);
+      require(writes == std::vector<std::uint64_t>({0, 2, 3}), "Independent/duplicate commands failed");
+      hardware.setStatus(true);
+      hardware.setStatus(false);
+      hardware.setStatus(false);
+      require(writes == std::vector<std::uint64_t>({0, 2, 3, 2, 1}), "Atomic status/duplicate writes failed");
       throws([&] { hardware.setRelay(2, true); });
     }
-    require(writes.back() == 0, "Destructor did not turn both relays OFF");
+    require(writes.back() == 1, "Destructor did not restore yellow ON / green OFF");
     require(closed == std::vector<int>({kRelays, kChip, kLock}), "GPIO ownership cleanup order failed");
 
     reset();
@@ -109,21 +113,21 @@ int main() {
       auto cfg = config();
       cfg.relay_active_high = {{false, true}};
       ist_gpio::Hardware hardware(cfg);
-      require(requested.config.attrs[0].attr.values == 1, "Active-low relay energized at startup");
-      hardware.setRelay(0, true);
+      require(requested.config.attrs[0].attr.values == 0, "Active-low yellow must start ON");
+      hardware.setRelay(0, false);
       hardware.setRelay(1, true);
-      require(writes == std::vector<std::uint64_t>({0, 2}), "Mixed polarity commands failed");
-      require(hardware.stop() && writes.back() == 1, "Mixed polarity OFF failed");
+      require(writes == std::vector<std::uint64_t>({1, 3}), "Mixed polarity commands failed");
+      require(hardware.stop() && writes.back() == 0, "Mixed polarity yellow failed");
     }
 
     reset();
     {
       ist_gpio::Hardware hardware(config());
       fail_write = true;
-      throws([&] { hardware.setRelay(0, true); });
+      throws([&] { hardware.setRelay(1, true); });
       require(!hardware.stop(), "Write failure must be reported");
       fail_write = false;
-      require(hardware.stop() && writes.back() == 0, "OFF was not retried after failure");
+      require(hardware.stop() && writes.back() == 1, "Yellow was not retried after failure");
     }
     reset();
     auto invalid = config();

@@ -31,13 +31,14 @@ class Hardware {
   explicit Hardware(const HardwareConfig &config);
   ~Hardware();
   void setRelay(std::size_t index, bool enabled);
+  void setStatus(bool ready);
   bool stop() noexcept;
  private:
   std::uint64_t relayBits(const std::array<bool, 2> &state) const;
   void writeRelays(const std::array<bool, 2> &state);
   HardwareConfig config_;
   FileDescriptor lock_, chip_, relays_;
-  std::array<bool, 2> state_{{false, false}};
+  std::array<bool, 2> state_{{true, false}};  // Yellow while starting/stopped; green only when ready.
 };
 
 }  // namespace ist_gpio

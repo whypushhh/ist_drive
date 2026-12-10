@@ -14,4 +14,12 @@ ament_target_dependencies(drive_controller rclcpp geometry_msgs std_msgs)
 install(TARGETS drive_controller DESTINATION lib/${PROJECT_NAME})
 install(DIRECTORY launch config DESTINATION share/${PROJECT_NAME})
 
+if(BUILD_TESTING)
+  enable_testing()
+  add_executable(test_drive_safety test/test_drive_safety.cpp)
+  target_compile_features(test_drive_safety PRIVATE cxx_std_17)
+  target_include_directories(test_drive_safety PRIVATE src)
+  add_test(NAME drive_signal_loss COMMAND test_drive_safety)
+endif()
+
 ament_package()

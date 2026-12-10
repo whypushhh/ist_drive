@@ -26,6 +26,7 @@ def generate_launch_description():
         include_package('radiolink_joy', sbus_port=LaunchConfiguration('sbus_port')),
         include_package('ist_drive_controller'),
         include_package('ist_gpio', filename='gpio_launch.py',
+                        automatic_status='true', monitor_motor=LaunchConfiguration('enable_motor'),
                         condition=IfCondition(LaunchConfiguration('enable_gpio'))),
         include_package('mobile_rs485', motor_port=LaunchConfiguration('motor_port'),
                         condition=IfCondition(LaunchConfiguration('enable_motor'))),

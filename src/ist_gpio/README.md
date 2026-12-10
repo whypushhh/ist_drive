@@ -6,24 +6,115 @@
 
 | 보드 커넥터 | 기존 Farmily 출력 | BCM GPIO | 구독 토픽 | 타입 |
 |---|---|---|---|---|
-| J24 | K1 / 부저 | 16 | `/ist_robotics/gpio/led_1` | `std_msgs/msg/Bool` |
-| J25 | K2 / 브레이크 | 20 | `/ist_robotics/gpio/led_2` | `std_msgs/msg/Bool` |
+| J24 / 노란불 | K1 / 부저 | 16 (J101 물리 36번) | `/ist_robotics/gpio/led_yellow` | `std_msgs/msg/Bool` |
+| J25 / 초록불 | K2 / 브레이크 | 20 (J101 물리 38번) | `/ist_robotics/gpio/led_green` | `std_msgs/msg/Bool` |
 
 J24/J25는 보드 커넥터 이름이며 라즈베리파이의 GPIO24/25가 아닙니다.
 두 출력 모두 `true=릴레이 ON`, `false=릴레이 OFF`입니다. 기본 active-high이므로
-ON은 GPIO HIGH입니다. 실제 접점의 열림/닫힘은 NO/NC 배선에 따라 달라집니다.
+ON은 GPIO HIGH입니다. 현재 보드는 두 출력 모두 NO 접점을 사용합니다.
+기존 `led_1`/`led_2` 토픽과 파라미터 이름은 각각 `led_yellow`/`led_green`으로 변경했습니다.
 
-- 두 토픽은 독립적으로 동작하고 마지막 명령을 유지합니다. 반복 발행은 필요 없습니다.
-- 시작 시 두 출력 OFF, 정상 종료·예외 발생 시 두 출력 OFF를 시도합니다.
+- 단독 GPIO 실행은 수동 모드입니다. 두 Bool 토픽의 마지막 명령을 독립적으로 유지합니다.
+  통합 `drive.launch.py`는 자동 상태 표시 모드로 실행하며 수동 Bool 명령은 무시합니다.
+- 시작 시 **노란불 ON / 초록불 OFF**, 정상 종료·예외 발생 시에도 이 상태를 시도합니다.
   SIGKILL·전원 단절 때는 소프트웨어 종료 동작을 보장할 수 없습니다.
 - QoS는 reliable/volatile, depth=1입니다. 노드 재시작 시 과거 ON 명령을 재사용하지
-  않으므로, 재시작 후 필요한 상태를 다시 발행합니다. 명령 timeout은 없습니다.
+  않습니다. 수동 명령은 timeout이 없고, 자동 상태 표시는 아래 health timeout을 적용합니다.
 - GPIO16/20만 요청합니다. K3·PWM·서보·I2C·ADC·수위·리미트·RPM 감시와
   Farmily 서비스/heartbeat는 포함하지 않습니다. `/ist_robotics/motor/brake`와도
   연결하지 않습니다. 기존 브레이크 릴레이를 일반 LED 출력으로 사용하는 구성입니다.
 - GPIO 번호·극성은 `config/gpio_params.yaml`에서 관리합니다. GPIO16/20의 중복 없는
   배치만 허용합니다. 파라미터는 시작 시 읽으며 실행 중 변경은 거부합니다.
   설치본에 반영하려면 수정 후 재빌드하고 노드를 다시 실행합니다.
+
+## 부팅 → 준비 완료 → 오류 표시
+
+여기서 launch 완료는 **필요한 노드와 장치 초기화가 정상으로 확인된 상태**입니다.
+조종기 전원 OFF·SBUS 입력 없음·failsafe/frame-lost는 LED 오류 조건에서 제외합니다.
+`Ctrl+C`로 launch를 종료하는 것은 준비 완료가 아니며 노란불로 돌아갑니다.
+
+| 상태 | 노란불 | 초록불 |
+|---|---|---|
+| 펌웨어 부팅 설정 적용, Docker/ROS 시작 대기 | ON | OFF |
+| ROS 초기화 중, 필요한 노드의 정상 보고 대기 | ON | OFF |
+| 필요한 모든 노드가 정상이며 500ms 동안 안정적 | OFF | ON |
+| 기존 오류 판단 발생 또는 health 보고 2초 단절 | ON | OFF |
+| 정상 launch 종료 | ON으로 설정 시도 | OFF로 설정 시도 |
+
+GPIO 노드는 다음 `std_msgs/msg/Bool` 상태를 감시합니다. 각 노드는 약 200ms마다
+현재 상태를 보고하며, 아래 오류 판단 시 false를 보냅니다. 오류가 해소된 뒤에는
+다시 500ms 안정 구간을 거쳐 초록불로 복귀합니다. 모터의 기존 고장 유지 조건은
+그대로이므로 모터 알람/통신 고장은 노드 재시작 전까지 초록불로 돌아가지 않습니다.
+
+| 상태 토픽 | true 조건 / false가 되는 조건 |
+|---|---|
+| `/ist_robotics/health/radiolink` | 수신기 노드 실행 + 시리얼 포트 열림. 포트 열기/읽기 실패·USB 단절은 false. 조종기 신호 유무는 영향 없음 |
+| `/ist_robotics/health/controller` | 제어 루프가 실행 중이면 true. 조종기 heartbeat/속도 입력 유무는 LED 판단에 사용하지 않음 |
+| `/ist_robotics/health/motor` | 초기화 완료 + 명령 유효 + 기존 알람/통신 고장 없음. 비정상 속도 입력·명령 timeout·알람·RS485 고장 시 false |
+
+`drive.launch.py`의 `enable_motor:=false`이면 모터 보고를 기다리지 않습니다.
+`run.sh release`의 기본 `ENABLE_MOTOR=false`도 동일합니다. 수신기/컨트롤러 노드는
+항상 감시하지만 **조종기가 꺼져 있어도 포트와 노드가 정상이면 초록불**입니다.
+수신기의 `Waiting for SBUS input ...`는 INFO 수준의 정상 대기 안내입니다.
+반면 USB/시리얼 장치 자체가 없거나 접근 실패인 경우는 실제 장치 오류로 노란불입니다.
+기존 `joy/heartbeat`와 신호 timeout은 주행 정지 판단에 계속 사용합니다. 신호가
+없으면 컨트롤러는 0속도를 발행하며, 초록불은 조종 가능 여부를 의미하지 않습니다.
+GPIO 쓰기 오류는 노란불/초록불 OFF를 시도한 뒤 실패 종료하며 launch가 재시도합니다.
+GPIO 회로·권한·드라이버 자체 고장으로 출력을 쓸 수 없으면 물리적인 점등까지
+보장할 수 없습니다. GPIO 프로세스 자체의 SIGKILL/정지 상태에는 별도 외부 watchdog이 없습니다.
+
+`health_timeout_ms`와 `ready_settle_ms`는 `config/gpio_params.yaml`에서 조정합니다.
+상태 감시는 주기적으로 수행하지만 GPIO 출력은 **상태가 바뀔 때만** 쓰며,
+두 색은 하나의 GPIO 요청으로 함께 전환합니다. launch는 종료되지 않고 계속 실행됩니다.
+
+추가된 `health/*`는 LED 판단용 Bool 토픽 3개입니다. 수신기·컨트롤러·모터 노드가
+각자 약 200ms마다 발행하고, `ist_gpio_node`가 구독해 종합합니다. 별도의 health
+패키지나 프로세스는 추가하지 않았습니다. `status_monitor.hpp`는 GPIO 노드 안에서
+미수신·false·2초 단절·500ms 정상 유지 시간을 계산하는 보조 코드입니다.
+`drive.launch.py`는 GPIO에 `automatic_status=true`와 모터 감시 여부를 전달합니다.
+모터의 고장 정지/래치 조건과 주행 제어는 기존 판단을 유지합니다.
+
+## Raspberry Pi 부팅 초기에 노란불 켜기 (한 번 설정)
+
+systemd나 Docker가 시작되기 전 펌웨어에서 GPIO 출력을 정하도록 설정합니다.
+라즈베리파이 **호스트**에서 기존 설정을 백업하고 파일을 엽니다.
+
+```bash
+sudo cp -a /boot/firmware/config.txt /boot/firmware/config.txt.before-ist-led
+sudo nano /boot/firmware/config.txt
+```
+
+파일 맨 끝에 다음 블록을 **한 번만 추가**합니다. 설치된
+`install/ist_gpio/share/ist_gpio/hardware/boot-led-config.txt`에도 같은 예제가 있습니다.
+OS에서 `/boot/config.txt`를 실제 설정 파일로 쓰는 경우 그 파일에 적용합니다.
+
+```ini
+[pi5]
+gpio=16=op,dh
+gpio=20=op,dl
+[all]
+```
+
+`op,dh`는 출력 HIGH(노란불 ON), `op,dl`은 출력 LOW(초록불 OFF)입니다.
+이 설정은 매 부팅에 적용되며 별도 LED 데몬이나 반복 점등 서비스가 필요 없습니다.
+기존 `ist-gpio-setup.service`는 그대로 GPIO 권한 준비에 사용합니다. ROS가 시작되면
+동일한 노란불 상태로 두 핀의 제어권을 요청하고 준비 완료 후 초록불로 바꿉니다.
+`gpio-hog`나 GPIO16/20을 계속 점유하는 별도 `gpioset` 서비스는 함께 사용하지 않습니다.
+
+설정과 새 설치본을 적용한 후 호스트를 재부팅하여 확인합니다.
+
+```bash
+sudo reboot
+```
+
+**전원이 들어오는 순간부터 0초 점등은 아닙니다.** 공식 문서상 펌웨어 설정 적용까지
+수 초가 걸릴 수 있고, Device Tree의 다른 핀 설정이 이를 덮어쓸 수 있습니다.
+GPIO16/20을 다른 overlay에 배정하지 않고 실물 부팅 과정에서 확인해야 합니다.
+[Raspberry Pi GPIO 부팅 설정](https://www.raspberrypi.com/documentation/computers/config_txt.html#gpio)
+
+노드 종료 시에는 노란불을 쓴 뒤 GPIO 소유권을 반환합니다. 반환 후 출력 유지 동작은
+커널/드라이버에 따라 달라지며, 코드에서 보장되는 구간은 GPIO 요청을 보유한 동안입니다.
+[Linux GPIO 소유권 설명](https://www.kernel.org/doc/html/latest/userspace-api/gpio/gpio-v2-get-line-ioctl.html)
 
 ## 필수 패키지
 
@@ -171,7 +262,7 @@ ros2 launch ist_gpio gpio_launch.py
 ```
 
 통합 `ros2 launch ist_drive_bringup drive.launch.py`와 `./run.sh release`는 기본으로
-GPIO 노드도 실행합니다. GPIO를 끄려면 launch에 `enable_gpio:=false`, 또는
+GPIO 노드도 **자동 상태 표시 모드**로 실행합니다. GPIO를 끄려면 launch에 `enable_gpio:=false`, 또는
 컨테이너 생성 시 `ENABLE_GPIO=false ./run.sh release`를 사용합니다.
 `ENABLE_MOTOR=false ENABLE_GPIO=false ./run.sh release`는 모터와 GPIO를 모두 끕니다.
 `./run.sh develop`은 셸만 열며 자동 빌드·launch를 실행하지 않습니다. 통합 실행 중에는 단독 GPIO 노드를
@@ -179,26 +270,28 @@ GPIO 노드도 실행합니다. GPIO를 끄려면 launch에 `enable_gpio:=false`
 launch가 2초 후 재시도합니다.
 
 다른 개발 컨테이너 셸(`docker exec -it ist_drive_develop_humble bash`)에서 ON/OFF를
-보냅니다. 배포 실행 중이라면 컨테이너명을 `ist_drive_release_humble`로 사용합니다.
+보냅니다. 아래 명령은 **단독 GPIO 실행(수동 모드)**에서 사용합니다.
+통합 자동 상태 표시 중에는 오류 표시를 덮어쓰지 않도록 수동 명령을 무시합니다.
 
 ```bash
-ros2 topic pub --once /ist_robotics/gpio/led_1 std_msgs/msg/Bool '{data: true}'
-ros2 topic pub --once /ist_robotics/gpio/led_1 std_msgs/msg/Bool '{data: false}'
-ros2 topic pub --once /ist_robotics/gpio/led_2 std_msgs/msg/Bool '{data: true}'
-ros2 topic pub --once /ist_robotics/gpio/led_2 std_msgs/msg/Bool '{data: false}'
+ros2 topic pub --once /ist_robotics/gpio/led_yellow std_msgs/msg/Bool '{data: true}'
+ros2 topic pub --once /ist_robotics/gpio/led_yellow std_msgs/msg/Bool '{data: false}'
+ros2 topic pub --once /ist_robotics/gpio/led_green std_msgs/msg/Bool '{data: true}'
+ros2 topic pub --once /ist_robotics/gpio/led_green std_msgs/msg/Bool '{data: false}'
 ```
 
-launch의 `namespace` 기본값은 `ist_robotics`이고 토픽은 상대 이름 `gpio/led_1`,
-`gpio/led_2`로 구현됩니다. namespace를 변경하면 두 토픽도 함께 이동합니다.
+launch의 `namespace` 기본값은 `ist_robotics`이고 토픽은 상대 이름 `gpio/led_yellow`,
+`gpio/led_green`로 구현됩니다. namespace를 변경하면 두 토픽도 함께 이동합니다.
 `ros2 run ist_gpio ist_gpio_node`의 기본 namespace도 `/ist_robotics`입니다.
 
 ## 검증
 
 ```bash
-colcon test --packages-select ist_gpio --event-handlers console_direct+
+colcon test --packages-select ist_gpio ist_drive_controller --event-handlers console_direct+
 colcon test-result --verbose
 ```
 
 하드웨어 경계 시험은 Linux의 open/ioctl/flock을 대체하여 실제 GPIO 없이
-초기 OFF, 독립 출력, 극성, 종료, 쓰기 실패, 핀 충돌, 중복 실행 차단을 확인합니다.
+초기 노란불, 독립 출력, 원자적 색 전환, 극성, 종료, 쓰기 실패, 핀 충돌, 중복 실행 차단을 확인합니다.
+상태 감시 시험은 전체 준비 대기·안정 시간·고장·보고 단절·선택적 모터 감시를 확인합니다.
 실물 접점·배선·라즈베리파이 부팅 동작은 대상 장치에서 별도로 확인합니다.

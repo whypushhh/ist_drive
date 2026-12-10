@@ -55,13 +55,28 @@ public:
         mode_ = create_publisher<std_msgs::msg::String>("joy/requested_mode", state_qos);
         swa_ = create_publisher<std_msgs::msg::Bool>("joy/swa", state_qos);
         heartbeat_ = create_publisher<std_msgs::msg::Empty>("joy/heartbeat", 1);
+        health_ = create_publisher<std_msgs::msg::Bool>("health/radiolink", rclcpp::QoS(1).reliable());
         cmd_ = create_publisher<geometry_msgs::msg::Twist>("joy/cmd_vel", 1);
         timer_ = create_wall_timer(5ms, [this] { tick(); });
+        health_timer_ = create_wall_timer(200ms, [this] { report_health(true); });
     }
 
     ~Receiver() override { if (fd_ >= 0) close(fd_); }
 
 private:
+    void report_health(bool force = false)
+    {
+        // LED health describes the receiver node/serial device, not transmitter power.
+        // Missing frames and failsafe still stop motion through the existing path.
+        const bool healthy = fd_ >= 0;
+        if (force || !last_health_ || *last_health_ != healthy) {
+            std_msgs::msg::Bool message;
+            message.data = healthy;
+            health_->publish(message);
+            last_health_ = healthy;
+        }
+    }
+
     void publish(const Controls& controls)
     {
         if (!last_mode_ || *last_mode_ != controls.mode) {
@@ -94,6 +109,7 @@ private:
         decoder_ = Decoder{};
         last_frame_.reset();
         publish({"stop", 0, 0, false});
+        report_health();
         RCLCPP_WARN(get_logger(), "SBUS disconnected: %s", port_.c_str());
     }
 
@@ -114,10 +130,11 @@ private:
                 return;
             }
             next_signal_warning_ = now + 2s;
+            report_health();
             RCLCPP_INFO(get_logger(), "SBUS open: %s (100000 8E2)", port_.c_str());
         }
         if (now >= next_signal_warning_) {
-            RCLCPP_WARN(get_logger(), "No valid SBUS frames on %s. Check CH1 output mode and RXD inversion.",
+            RCLCPP_INFO(get_logger(), "Waiting for SBUS input on %s (transmitter may be off).",
                         port_.c_str());
             next_signal_warning_ = now + 5s;
         }
@@ -165,13 +182,16 @@ private:
     std::optional<Clock::time_point> last_frame_;
     std::optional<std::string> last_mode_;
     std::optional<bool> last_swa_;
+    std::optional<bool> last_health_;
     rclcpp::Clock log_clock_{RCL_STEADY_TIME};
     rclcpp::Publisher<std_msgs::msg::UInt16MultiArray>::SharedPtr raw_;
     rclcpp::Publisher<std_msgs::msg::String>::SharedPtr mode_;
     rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr swa_;
     rclcpp::Publisher<std_msgs::msg::Empty>::SharedPtr heartbeat_;
+    rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr health_;
     rclcpp::Publisher<geometry_msgs::msg::Twist>::SharedPtr cmd_;
     rclcpp::TimerBase::SharedPtr timer_;
+    rclcpp::TimerBase::SharedPtr health_timer_;
 };
 } // namespace radiolink_joy
 

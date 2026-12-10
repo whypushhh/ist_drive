@@ -1,0 +1,7 @@
+# Add once at the END of /boot/firmware/config.txt on the Raspberry Pi 5 host.
+# GPIO16 = yellow (J101 pin 36), GPIO20 = green (J101 pin 38), both active-high.
+# Firmware applies this before Docker/ROS; the ROS GPIO node then owns these lines.
+[pi5]
+gpio=16=op,dh
+gpio=20=op,dl
+[all]

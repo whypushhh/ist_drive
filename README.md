@@ -63,9 +63,16 @@ ros2 launch ist_drive_bringup drive.launch.py sbus_port:=/dev/ttyJoy
 ### J24/J25 GPIO 릴레이
 
 `ist_gpio`는 Raspberry Pi 5에서 J24(GPIO16, 기존 K1/부저)와 J25(GPIO20, 기존
-K2/브레이크)만 제어합니다. `/ist_robotics/gpio/led_1`, `/ist_robotics/gpio/led_2`에
-`std_msgs/msg/Bool`을 보내며 `true=ON`, `false=OFF`입니다. 시작·정상 종료 시
-두 출력은 OFF입니다. 모터의 `motor/brake` 요청과 연결하지 않습니다.
+K2/브레이크)만 제어합니다. `/ist_robotics/gpio/led_yellow`, `/ist_robotics/gpio/led_green`에
+`std_msgs/msg/Bool`을 보내며 `true=ON`, `false=OFF`입니다. 단독 GPIO launch에서는
+수동 제어하고, 통합 `drive.launch.py`에서는 부팅/준비 중 노란불, 전체 준비 완료 시
+초록불, 기존 오류 판단 또는 노드 상태 보고 단절 시 노란불로 자동 표시합니다.
+시작·정상 종료 시에는 노란불 ON / 초록불 OFF입니다. 모터의 `motor/brake` 요청과 연결하지 않습니다.
+자동 표시에서는 수신기·컨트롤러와 활성화한 모터의 정상 보고를 기다리며 수동 Bool 명령은 무시합니다.
+조종기 OFF·SBUS 신호 없음·failsafe는 LED 오류 조건에서 제외합니다. 수신기 포트와
+노드가 정상이면 초록불이며, 신호가 없을 때 주행을 정지하는 기존 감시는 계속 동작합니다.
+부팅 초기 노란불은 `/boot/firmware/config.txt`에 GPIO16 HIGH/GPIO20 LOW를 한 번 설정합니다.
+정확한 설정 내용과 GPIO 출력 유지 조건은 아래 설치 안내를 참고합니다.
 
 빌드 후 라즈베리파이 **호스트**에서
 `bash /home/ist/ist_drive/src/ist_gpio/scripts/install_gpio_service.sh ist`를 실행합니다.

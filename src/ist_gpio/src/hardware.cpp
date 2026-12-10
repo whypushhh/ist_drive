@@ -48,7 +48,7 @@ Hardware::Hardware(const HardwareConfig &config) : config_(config) {
   // This package owns only the original K1/K2 lines. Reject duplicate/other pins.
   if (!((config.relays[0] == 16 && config.relays[1] == 20) ||
         (config.relays[0] == 20 && config.relays[1] == 16))) {
-    throw std::invalid_argument("led_1_gpio and led_2_gpio must be GPIO16 and GPIO20, without duplicates");
+    throw std::invalid_argument("led_yellow_gpio and led_green_gpio must be GPIO16 and GPIO20, without duplicates");
   }
   lock_.reset(::open("/run/lock/ist_gpio.lock", O_RDWR | O_CLOEXEC));
   check(lock_.get() >= 0, "Open ist_gpio.lock (run install_gpio_service.sh on the host first)");
@@ -72,7 +72,7 @@ Hardware::Hardware(const HardwareConfig &config) : config_(config) {
   request.config.attrs[0].attr.id = GPIO_V2_LINE_ATTR_ID_OUTPUT_VALUES;
   request.config.attrs[0].attr.values = relayBits(state_);
   request.config.attrs[0].mask = 3;
-  // Set both OFF atomically with the initial output request (also for active-low).
+  // Preserve the firmware's boot indication while taking ownership of both lines.
   check(::ioctl(chip_.get(), GPIO_V2_GET_LINE_IOCTL, &request) == 0,
         "Request GPIO16/20 (check pin conflicts and GPIO v2 kernel support)");
   relays_.reset(request.fd);
@@ -104,10 +104,15 @@ void Hardware::setRelay(std::size_t index, bool enabled) {
   writeRelays(next);
 }
 
+void Hardware::setStatus(bool ready) {
+  const std::array<bool, 2> next{{!ready, ready}};
+  if (next != state_) writeRelays(next);  // Both colours change in one GPIO request.
+}
+
 bool Hardware::stop() noexcept {
   if (relays_.get() < 0) return true;
-  // Always attempt OFF, even after a failed write with an uncertain output state.
-  try { writeRelays({{false, false}}); return true; }
+  // Always attempt yellow ON / green OFF, including after an uncertain write.
+  try { writeRelays({{true, false}}); return true; }
   catch (...) { return false; }
 }
 }  // namespace ist_gpio

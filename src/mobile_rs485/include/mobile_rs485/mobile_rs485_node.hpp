@@ -105,15 +105,18 @@ private:
     rclcpp::CallbackGroup::SharedPtr input_group_;
     rclcpp::TimerBase::SharedPtr cmd_timer_;
     rclcpp::TimerBase::SharedPtr diagnostic_timer_;
+    rclcpp::TimerBase::SharedPtr health_timer_;
     rclcpp::Subscription<geometry_msgs::msg::Twist>::SharedPtr sub_cmd_vel_;
     rclcpp::Publisher<std_msgs::msg::Float32MultiArray>::SharedPtr pub_rpm_array_;
     rclcpp::Publisher<std_msgs::msg::String>::SharedPtr pub_motor_info_;
 
     rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr pub_motor_brake_;
+    rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr pub_health_;
     rclcpp::Service<ist_drive_interfaces::srv::ServoControl>::SharedPtr srv_servo_control_;
 
     // --- 내부 메서드 ---
     void publish_brake(bool engaged);
+    void publish_health(bool force_error = false);
     void server_servo_control(
         const std::shared_ptr<ist_drive_interfaces::srv::ServoControl::Request> req,
         std::shared_ptr<ist_drive_interfaces::srv::ServoControl::Response> res);

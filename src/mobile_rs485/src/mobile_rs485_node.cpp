@@ -96,6 +96,8 @@ MobileRS485Node::MobileRS485Node()
 
     pub_motor_brake_ = create_publisher<std_msgs::msg::Bool>(
         "motor/brake", rclcpp::QoS(1).reliable().transient_local());
+    pub_health_ = create_publisher<std_msgs::msg::Bool>("health/motor", rclcpp::QoS(1).reliable());
+    publish_health(true);
     publish_brake(true);
 
     if (!serial_.open(port_, baud_)) {
@@ -141,6 +143,7 @@ MobileRS485Node::MobileRS485Node()
         std::bind(&MobileRS485Node::publish_diagnostic, this));
     publish_brake(false);
     next_feedback_ = std::chrono::steady_clock::now();
+    health_timer_ = create_wall_timer(std::chrono::milliseconds(200), [this] { publish_health(); });
 
     RCLCPP_INFO(this->get_logger(),
         "노드 시작 완료 (profile accel=%.1f decel=%.1f stop_decel=%.1f wheel RPM/s, bus idle=20ms, feedback target=%dms)",
@@ -317,6 +320,7 @@ void MobileRS485Node::cmd_vel_callback(const geometry_msgs::msg::Twist::SharedPt
         stop_requested_ = true;
         zero_command_since_ = now - std::chrono::milliseconds(stop_confirm_ms_);
         last_cmd_vel_time_ = steady_clock_.now() - rclcpp::Duration::from_seconds(cmd_timeout_ms_ / 1000.0 + 1.0);
+        publish_health(true);  // force_error never takes state_mutex_ again.
         return;
     }
     // Input-source agnostic: no joystick state, mode, extra topic or service.
@@ -337,6 +341,18 @@ void MobileRS485Node::publish_brake(bool engaged)
     std_msgs::msg::Bool msg;
     msg.data = engaged; // logical request, not the electrical GPIO level.
     pub_motor_brake_->publish(msg);
+}
+
+void MobileRS485Node::publish_health(bool force_error)
+{
+    if (!rclcpp::ok(get_node_base_interface()->get_context())) return;
+    std_msgs::msg::Bool message;
+    message.data = false;
+    if (!force_error && !stopped_ && !rs485_failed_ && !motor_alarm_active_) {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        message.data = (steady_clock_.now() - last_cmd_vel_time_).nanoseconds() / 1000000LL <= cmd_timeout_ms_;
+    }
+    pub_health_->publish(message);
 }
 
 void MobileRS485Node::server_servo_control(
@@ -429,6 +445,7 @@ void MobileRS485Node::send_commands()
     }
 
     if (watchdog_expired && !cmd_watchdog_expired_.exchange(true)) {
+        publish_health(true);
         std_msgs::msg::String err;
         err.data = "cmd_vel 명령 타임아웃 — 바퀴 구동 차단";
         pub_motor_info_->publish(err);
@@ -601,6 +618,7 @@ void MobileRS485Node::publish_feedback()
                 (code ? " BL80R alarm code " + std::to_string(code) : " No Error");
             pub_motor_info_->publish(info);
             if (code && !motor_alarm_active_.exchange(true)) {
+                publish_health(true);
                 publish_brake(true);
                 stop_all_motors();
             }
@@ -797,6 +815,7 @@ void MobileRS485Node::handle_rs485_failure(const std::string& reason)
 
     // send_commands / publish_feedback 추가 실행 차단
     stopped_.store(true);
+    publish_health(true);
     publish_brake(true); // Independent BRK request before potentially blocking bus writes.
 
     RCLCPP_FATAL(this->get_logger(),
