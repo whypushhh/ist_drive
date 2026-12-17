@@ -14,11 +14,16 @@
     external_brake_enabled: false  # true only after GPIO/BRK wiring is installed
     brk_active_level: 0  # BL80R BRK low=engaged; topic Bool is logical, not GPIO voltage
     response_timeout_ms: 100
-    accel_time_ms: 100
-    decel_time_ms: 100
-    profile_accel_rpm_s: 250.0
-    profile_decel_rpm_s: 300.0
-    profile_stop_decel_rpm_s: 150.0
+    request_interval_ms: 12  # 주행·일반 정지·조회 요청의 시작 간격 [0~40ms]
+    # BL80R 내부 설정 [ms]. 정지 ↔ 정격 속도 기준, 초기화 시에만 적용 (ACC/DEC 노브 0).
+    accel_time_ms: 200
+    decel_time_ms: 200
+    # 바퀴 접선 속도 기준. 직진 시 차체 가감속과 동일하며 회전 시 좌우를 함께 제한.
+    profile_accel_mps2: 4.5  # 출발 및 반전 후 가속
+    profile_decel_mps2: 5.0  # 같은 방향으로 주행 중 감속
+    profile_reverse_decel_mps2: 6.0  # 방향 반전 시 0까지 감속
+    profile_stop_decel_mps2: 2.5  # cmd_vel이 0인 일반 정지
+    profile_jerk_mps3: 30.0  # S커브 가속도 변화율 [m/s³]
     stop_confirm_ms: 40
     feedback_period_ms: 200
     cmd_timeout_ms: 1000

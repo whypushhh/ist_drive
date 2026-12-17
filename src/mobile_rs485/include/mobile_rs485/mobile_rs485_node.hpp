@@ -9,6 +9,7 @@
 
 #include "mobile_rs485/rs485_serial.hpp"
 #include "mobile_rs485/modbus_rtu.hpp"
+#include "mobile_rs485/velocity_profile.hpp"
 
 #include <array>
 #include <mutex>
@@ -42,18 +43,17 @@ private:
     int accel_time_ms_;       // BL80R 가속 시간 설정값 [ms]
     int decel_time_ms_;       // BL80R 감속 시간 설정값 [ms]
     int pole_pairs_;          // 모터 극대수
+    static constexpr int MIN_FEEDBACK_PERIOD_MS = 150;
     int feedback_period_ms_;  // 피드백 읽기 주기 [ms]
-    double profile_accel_rpm_s_; // Wheel target magnitude increase [RPM/s].
-    double profile_decel_rpm_s_; // Magnitude decrease; both rates zero select native-only.
-    double profile_stop_decel_rpm_s_; // Ordinary zero-input stop, including native-only running mode.
+    double motor_rpm_per_mps_;
+    ProfileLimits limits_{};
 
     // --- 시리얼 포트 ---
     RS485Serial serial_;
     std::mutex serial_mutex_;
 
     // --- 상태 ---
-    // target_wheel_rpms_: cmd_vel 콜백에서 갱신, send_commands에서 읽기
-    std::array<float, 4> target_wheel_rpms_{};
+    WheelSpeeds target_speeds_{};  // m/s, protected by state_mutex_.
     bool stop_requested_{true};  // All active Twist components are exactly zero.
     // feedback_wheel_rpms_: publish_feedback에서 갱신, rpm_array 토픽 퍼블리시용
     std::array<float, 4> feedback_wheel_rpms_{};
@@ -93,9 +93,11 @@ private:
     bool gpio_permitted_{false};  // Protected by state_mutex_.
     bool wait_for_hold_{false};   // A stale permit cannot resume motion before a brake acknowledgement.
     SteadyTime gpio_deadline_{};
+    // A brief hold/release during a bus transaction must still invalidate the previous command.
+    SteadyTime pending_release_{};  // Protected by state_mutex_. Cleared by a fresh standstill round.
     std::array<uint16_t, 4> last_speed_{};
     bool speed_batch_unconfirmed_{false};
-    std::array<float, 4> profiled_wheel_rpms_{};
+    Motion motion_{};
     SteadyTime profile_time_{};
     std::array<SteadyTime, 4> last_write_time_{};
     SteadyTime last_request_{}, last_speed_batch_{};
@@ -103,7 +105,7 @@ private:
     // Each RPM reply refreshes only its own drive; direction changes cannot defer reads.
     static constexpr int FEEDBACK_TIMEOUT_MS = 1500;
     std::array<SteadyTime, 4> feedback_deadlines_{};
-    SteadyTime next_feedback_{}, next_alarm_{};
+    SteadyTime feedback_round_start_{}, next_feedback_{}, next_alarm_{};
     std::array<float, 4> expected_motion_rpm_{};
     std::array<SteadyTime, 4> motion_missing_since_{};
     uint64_t transactions_{0}, transaction_failures_{0};
@@ -145,14 +147,16 @@ private:
     void publish_diagnostic();
 
     // 오류/워치독/종료 시 모든 모터 즉시 정지·브레이크
+    bool all_stops_confirmed() const;
     void stop_all_motors();
     bool stop_selected_motors_brake(const std::array<bool, 4>& selection);
 
-    bool write_direction(size_t wheel, uint16_t direction);
-    bool transact(uint8_t addr, uint16_t reg, uint16_t& val, bool write);
-
-    // 휠 RPM + 설치 방향 -> Modbus direction 값
-    uint16_t compute_direction(float wheel_rpm, bool is_reverse_install);
+    // Setup, ServoControl and fault/shutdown stops always use the fixed interval.
+    static constexpr int FIXED_REQUEST_INTERVAL_MS = 12;
+    static constexpr int MOTOR_RECOVERY_MS = 40;
+    int request_interval_ms() const;
+    bool write_direction(size_t wheel, uint16_t direction, int interval_ms);
+    bool transact(uint8_t addr, uint16_t reg, uint16_t& val, bool write, int interval_ms);
 
     // last_direction + reverse_install → 휠 RPM 부호 결정
     float direction_to_feedback_sign(uint16_t direction, bool is_reverse_install);
@@ -161,8 +165,8 @@ private:
     void handle_rs485_failure(const std::string& reason = "RS485 통신 끊김");
 
     // All writes validate the exact register/value echo.
-    bool modbus_write(uint8_t addr, uint16_t reg, uint16_t val);
-    bool modbus_read(uint8_t addr, uint16_t reg, uint16_t& val);
+    bool modbus_write(uint8_t addr, uint16_t reg, uint16_t val, int interval_ms = FIXED_REQUEST_INTERVAL_MS);
+    bool modbus_read(uint8_t addr, uint16_t reg, uint16_t& val, int interval_ms = FIXED_REQUEST_INTERVAL_MS);
 };
 
 } // namespace mobile_rs485

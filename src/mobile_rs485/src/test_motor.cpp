@@ -20,7 +20,7 @@ using namespace std::chrono_literals;
 
 volatile std::sig_atomic_t interrupted = 0;
 constexpr int response_timeout_ms = 200;
-// Standalone test defaults, matching motor.yaml; this utility does not load ROS parameters.
+// Standalone settings differ from motor.yaml. This utility does not load ROS parameters.
 constexpr double wheel_radius = 0.1015;
 constexpr double gear_ratio = 40.0;
 constexpr uint16_t max_motor_rpm = 6000;
@@ -56,7 +56,7 @@ void usage()
         "  test_motor <port> <slave_addr> <vel_m/s> [baud=19200]\n"
         "    slave_addr: 1..7 (DIP 주소), baud: 9600 또는 19200\n"
         "    양수=정회전(CW), 음수=역회전(CCW); 차체 장착 방향 보정 없음\n"
-        "    wheel_radius=0.1015m, gear_ratio=20, 모터 50..3000 RPM 범위\n"
+        "    wheel_radius=%.4fm, gear_ratio=%.0f, 모터 %u..%u RPM 범위\n"
         "    예: test_motor /dev/ttyRS485 1 0.2 19200\n"
         "        test_motor /dev/ttyRS485 2 -0.2 9600\n\n"
         "구동 시험: 바퀴를 띄우고 같은 포트를 쓰는 노드를 종료하세요.\n"
@@ -64,7 +64,8 @@ void usage()
         "구동 설정은 RS485 전용 제어(단자 BRK 미사용), 극대수 4, 가감속 200ms입니다.\n"
         "설정은 변경된 값만 저장하며 motor.yaml을 읽지 않습니다.\n"
         "Ctrl+C/SIGTERM 또는 통신·알람 오류 시 선택한 주소에 STOP을 보냅니다.\n"
-        "통신 단절·강제 종료 시 물리적 정지는 보장할 수 없습니다.\n");
+        "통신 단절·강제 종료 시 물리적 정지는 보장할 수 없습니다.\n",
+        wheel_radius, gear_ratio, unsigned(MIN_MOTOR_RPM), unsigned(max_motor_rpm));
 }
 
 class Bus {
@@ -255,7 +256,8 @@ int run_motor(const char* port, int baud, uint8_t addr, double speed, uint16_t r
 {
     std::printf("=== BL80R motor test: port=%s baud=%d addr=%u speed=%.3f m/s target=%u RPM ===\n",
                 port, baud, addr, speed, rpm);
-    std::printf("Setup: RS485-only (terminal BRK unused), pole_pairs=4, max=3000 RPM, accel/decel=200ms.\n");
+    std::printf("Setup: RS485-only (terminal BRK unused), pole_pairs=4, max=%u RPM, accel/decel=200ms.\n",
+                unsigned(max_motor_rpm));
     RS485Serial serial;
     if (!serial.open(port, baud)) {
         std::fprintf(stderr, "Cannot open/lock %s. Stop other serial users first.\n", port);

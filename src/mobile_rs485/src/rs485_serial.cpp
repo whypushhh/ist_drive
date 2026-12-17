@@ -1,5 +1,6 @@
 #include "mobile_rs485/rs485_serial.hpp"
 
+#include <cerrno>
 #include <fcntl.h>
 #include <unistd.h>
 #include <termios.h>
@@ -135,9 +136,12 @@ int RS485Serial::read_bytes(uint8_t* buf, int expected_len, int timeout_ms)
         FD_SET(fd_, &fds);
 
         int ret = select(fd_ + 1, &fds, nullptr, nullptr, &tv);
+        // Keep the original deadline and any partial reply. Never resend a write.
+        if (ret < 0 && errno == EINTR) continue;
         if (ret <= 0) break; // timeout or error
 
         ssize_t n = ::read(fd_, buf + total, static_cast<size_t>(expected_len - total));
+        if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
         if (n <= 0) break;
         total += static_cast<int>(n);
     }
