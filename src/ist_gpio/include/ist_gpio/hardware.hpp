@@ -1,5 +1,7 @@
 #pragma once
 
+#include <ist_drive_interfaces/motor_fault_latch.hpp>
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -36,14 +38,14 @@ class Hardware {
   ~Hardware();
   bool setRelay(std::size_t index, bool enabled);  // True when the output changed.
   bool setStatus(bool ready, bool brake_engaged);  // Returns whether J26 changed.
-  bool manualReleaseRequired() const;
-  void requireManualRelease(bool required);
+  bool motorFaultLatched() const { return lock_.latched(); }
   bool stop() noexcept;
  private:
   std::uint64_t relayBits(const RelayState &state) const;
   void writeRelays(const RelayState &state, std::uint64_t mask);
   HardwareConfig config_;
-  FileDescriptor lock_, chip_, relays_;
+  ist_drive_interfaces::MotorFaultLatch lock_;
+  FileDescriptor chip_, relays_;
   RelayState state_ = kInitialState;
 };
 

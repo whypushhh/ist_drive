@@ -54,9 +54,7 @@ Hardware::Hardware(const HardwareConfig &config) : config_(config) {
   }
   if (config.relays[kMotorBrake] != 21)
     throw std::invalid_argument("motor_brake_gpio must be GPIO21 (J26/K3)");
-  lock_.reset(::open("/run/lock/ist_gpio.lock", O_RDWR | O_CLOEXEC));
-  check(lock_.get() >= 0, "Open ist_gpio.lock (run install_gpio_service.sh on the host first)");
-  check(::flock(lock_.get(), LOCK_EX | LOCK_NB) == 0, "ist_gpio already running or being configured");
+  check(::flock(lock_.fd(), LOCK_EX | LOCK_NB) == 0, "ist_gpio already running or being configured");
   chip_.reset(openChip(config.gpio_chip));
 
   gpio_v2_line_request request{};
@@ -83,20 +81,6 @@ Hardware::Hardware(const HardwareConfig &config) : config_(config) {
 }
 
 Hardware::~Hardware() { stop(); }
-
-// The exclusively held /run/lock file survives node/container restarts within a boot.
-// Mark before releasing J26. Only a clean shutdown while healthy and released clears it.
-bool Hardware::manualReleaseRequired() const {
-  char marker{};
-  const auto size = ::pread(lock_.get(), &marker, 1, 0);
-  check(size >= 0, "Read J26 release interlock");
-  return size != 0 && marker != '0';
-}
-
-void Hardware::requireManualRelease(bool required) {
-  const char marker = required ? '1' : '0';
-  check(::pwrite(lock_.get(), &marker, 1, 0) == 1, "Save J26 release interlock");
-}
 
 std::uint64_t Hardware::relayBits(const RelayState &state) const {
   std::uint64_t bits = 0;

@@ -51,6 +51,10 @@ class GpioNode : public rclcpp::Node {
                   "Manual LED command ignored in automatic_status mode; use standalone GPIO launch for testing");
               return;
             }
+            if (i == kMotorBrake && !message->data && hardware_->motorFaultLatched()) {
+              RCLCPP_WARN(get_logger(), "Motor fault: J26 release blocked until host reboot");
+              return;
+            }
             if (hardware_->setRelay(i, message->data)) {
               RCLCPP_INFO(get_logger(), "%s: %s", names_[i], message->data ? "ON" : "OFF");
             }
@@ -62,10 +66,7 @@ class GpioNode : public rclcpp::Node {
     if (automatic_status_) {
       brake_pub_ = create_publisher<std_msgs::msg::Bool>("gpio/motor_brake", qos);
       motor_hold_ = monitor_motor;
-      const bool manual_restart = monitor_motor && hardware_->manualReleaseRequired();
-      brake_ = BrakeInterlock(monitor_motor && !manual_restart);
-      if (manual_restart)
-        RCLCPP_WARN(get_logger(), "Previous run interrupted or braked: waiting for manual release after recovery");
+      brake_ = BrakeInterlock(monitor_motor);
       if (monitor_motor) {
         permit_pub_ = create_publisher<std_msgs::msg::Bool>("gpio/drive_allowed", qos);
         motor_brake_sub_ = create_subscription<std_msgs::msg::Bool>(
@@ -91,14 +92,16 @@ class GpioNode : public rclcpp::Node {
         publishPermit();
       });
       updateStatus();
+    } else {
+      // A motor running separately can fault after a manual GPIO release.
+      status_timer_ = create_wall_timer(std::chrono::milliseconds(100), [this] {
+        if (hardware_->motorFaultLatched() && hardware_->setRelay(kMotorBrake, true))
+          RCLCPP_ERROR(get_logger(), "Motor fault: J26 engaged until host reboot");
+      });
     }
   }
 
-  bool stop() {
-    if (!hardware_->stop()) return false;
-    if (permit_pub_ && !brake_.engaged()) hardware_->requireManualRelease(false);
-    return true;
-  }
+  bool stop() { return hardware_->stop(); }
 
  private:
   void publishPermit() {
@@ -110,15 +113,16 @@ class GpioNode : public rclcpp::Node {
 
   void updateStatus(std::optional<bool> command = std::nullopt) {
     const auto now = StatusMonitor::Clock::now();
-    const bool ready = monitor_->ready(now);
+    // The motor writes the latch before reporting the fault over ROS. Check
+    // on every status tick and release request, including after a relaunch.
+    const bool motor_fault = hardware_->motorFaultLatched();
+    const bool ready = !motor_fault && monitor_->ready(now);
     const bool was_blocked = brake_.blocked();
-    const bool was_engaged = brake_.engaged();
     brake_.update(ready, motor_hold_);
     if (command && !brake_.command(*command)) {
       RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
                           "Brake release rejected: waiting for healthy nodes and motor release");
     }
-    if (permit_pub_ && was_engaged && !brake_.engaged()) hardware_->requireManualRelease(true);
     // Apply locally even if DDS is disconnected. A status recovery never replays a release.
     const bool changed = hardware_->setStatus(ready, brake_.engaged());
     if (changed || (!was_blocked && brake_.blocked()) || last_status_.empty()) {
@@ -130,7 +134,8 @@ class GpioNode : public rclcpp::Node {
       }
       RCLCPP_INFO(get_logger(), "J26 brake: %s", brake_.engaged() ? "ENGAGED" : "RELEASED");
     }
-    const auto reason = ready ? std::string("ready") : monitor_->pending(now);
+    const auto reason = motor_fault ? "motor fault: inspect and reboot host" :
+                        ready ? std::string("ready") : monitor_->pending(now);
     const auto description = reason.empty() ? std::string("waiting for stable health") : reason;
     if (description != last_status_) {
       RCLCPP_INFO(get_logger(), "Status LEDs: yellow=%s green=%s (%s), brake=%s",

@@ -39,7 +39,9 @@ DriveCommand drive_command(double rpm, double target_rpm, bool inverted,
 
 MobileRS485Node::MobileRS485Node()
 : Node("mobile_rs485_node"),
-  last_cmd_vel_time_(steady_clock_.now())
+  last_cmd_vel_time_(steady_clock_.now()),
+  require_gpio_(declare_parameter<bool>("require_gpio", false)),
+  motor_fault_(require_gpio_)
 {
     load_parameters();
 
@@ -151,7 +153,6 @@ MobileRS485Node::~MobileRS485Node()
 
 void MobileRS485Node::load_parameters()
 {
-    require_gpio_ = declare_parameter<bool>("require_gpio", false);
     port_ = declare_parameter<std::string>("port", "/dev/ttyRS485");
     baud_ = declare_parameter<int>("baud", 19200);
     const auto ids = declare_parameter<std::vector<int64_t>>("motor_addresses", {1, 2, 3, 4});
@@ -262,6 +263,9 @@ bool MobileRS485Node::init_motors()
     for (size_t i = 0; i < slave_addrs_.size(); ++i) {
         stopped[i] = modbus_write(slave_addrs_[i], REG_DIRECTION, DIR_STOP);
     }
+    // A relaunch may repeat STOP, but must never re-arm after a motor fault.
+    if (motor_fault_.latched())
+        throw std::runtime_error("모터 고장 기록으로 주행 차단 — 원인 점검 후 호스트 재부팅 필요");
     for (size_t i = 0; i < slave_addrs_.size(); ++i) {
         motor_initialized_[i] = stopped[i] && init_motor(i);
         if (!motor_initialized_[i])
@@ -333,6 +337,7 @@ bool MobileRS485Node::init_motor(size_t i)
     if (code == 0) return true;
     // A responding drive reporting an alarm cannot be treated as an absent drive.
     motor_alarm_active_ = true;
+    latch_motor_fault();
     RCLCPP_ERROR(get_logger(), "Startup alarm addr=%u code=0x%04X: brake held", addr, code);
     return false;
 }
@@ -426,7 +431,7 @@ void MobileRS485Node::server_servo_control(
     }
     if (req->mode && (motor_alarm_active_ || rs485_failed_ || stopped_)) {
         res->success = false;
-        res->message = "Latched motor/communication fault; restart after inspection";
+        res->message = "Motor/communication fault. Inspect and reboot the host.";
         return;
     }
     if (req->node_id != 0 && !motor_initialized_[req->node_id - 1]) {
@@ -714,14 +719,16 @@ void MobileRS485Node::publish_feedback()
         if (!motor_initialized_[i]) return;
         uint16_t code = 0;
         if (modbus_read(slave_addrs_[i], REG_ALARM_CODE, code, request_interval_ms())) {
+            if (code && !motor_alarm_active_.exchange(true)) {
+                latch_motor_fault();
+                publish_health(true);
+                RCLCPP_ERROR(get_logger(), "BL80R alarm addr=%u code=0x%04X", slave_addrs_[i], code);
+                stop_all_motors();
+            }
             std_msgs::msg::String info;
             info.data = "addr=" + std::to_string(slave_addrs_[i]) +
                 (code ? " BL80R alarm code " + std::to_string(code) : " No Error");
             pub_motor_info_->publish(info);
-            if (code && !motor_alarm_active_.exchange(true)) {
-                publish_health(true);
-                stop_all_motors();
-            }
         }
         return;
     }
@@ -919,6 +926,17 @@ bool MobileRS485Node::transact(uint8_t addr, uint16_t reg, uint16_t& val, bool w
     return ok;
 }
 
+void MobileRS485Node::latch_motor_fault()
+{
+    // Only confirmed faults reach here. A transient health loss, manual brake
+    // or ordinary shutdown must never inhibit the next healthy launch.
+    if (!motor_fault_.latch()) {
+        RCLCPP_FATAL(get_logger(), "모터 고장 기록 실패 — 주행 차단 중, 재시작 전 호스트 점검 필요");
+        return;
+    }
+    RCLCPP_ERROR(get_logger(), "모터 고장으로 제동 유지 — 원인 점검 후 호스트 재부팅 필요");
+}
+
 void MobileRS485Node::handle_rs485_failure(const std::string& reason)
 {
     // 중복 호출 방지 (atomic CAS)
@@ -927,11 +945,10 @@ void MobileRS485Node::handle_rs485_failure(const std::string& reason)
 
     // send_commands / publish_feedback 추가 실행 차단
     stopped_.store(true);
+    latch_motor_fault();
     publish_health(true);  // Request braking before potentially blocking bus writes.
 
-    RCLCPP_FATAL(this->get_logger(),
-        "%s — RS485 브레이크 명령; 주행 차단 유지, 점검 후 노드 재시작 필요", reason.c_str());
-
+    RCLCPP_FATAL(this->get_logger(), "%s — RS485 제동 및 주행 차단", reason.c_str());
 
     std_msgs::msg::String err;
     err.data = reason;

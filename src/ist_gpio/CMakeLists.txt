@@ -11,10 +11,11 @@ find_package(ament_cmake REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(rcl_interfaces REQUIRED)
 find_package(std_msgs REQUIRED)
+find_package(ist_drive_interfaces REQUIRED)
 
 add_executable(ist_gpio_node src/gpio_node.cpp src/hardware.cpp)
 target_include_directories(ist_gpio_node PRIVATE include)
-ament_target_dependencies(ist_gpio_node rclcpp rcl_interfaces std_msgs)
+ament_target_dependencies(ist_gpio_node rclcpp rcl_interfaces std_msgs ist_drive_interfaces)
 install(TARGETS ist_gpio_node DESTINATION lib/${PROJECT_NAME})
 install(DIRECTORY launch config hardware DESTINATION share/${PROJECT_NAME})
 install(PROGRAMS scripts/setup_gpio.sh scripts/install_gpio_service.sh

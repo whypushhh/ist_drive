@@ -5,6 +5,7 @@
 #include <std_msgs/msg/float32_multi_array.hpp>
 #include <std_msgs/msg/string.hpp>
 #include <std_msgs/msg/bool.hpp>
+#include <ist_drive_interfaces/motor_fault_latch.hpp>
 #include <ist_drive_interfaces/srv/servo_control.hpp>
 
 #include "mobile_rs485/rs485_serial.hpp"
@@ -92,7 +93,8 @@ private:
     // Signed target profile is open loop; BL80R retains its internal speed loop.
     using SteadyTime = std::chrono::steady_clock::time_point;
     // Integrated launch requires a fresh permit after GPIO has released J26.
-    bool require_gpio_{false};
+    const bool require_gpio_;
+    ist_drive_interfaces::MotorFaultLatch motor_fault_;
     bool gpio_permitted_{false};  // Protected by state_mutex_.
     bool wait_for_hold_{false};   // A stale permit cannot resume motion before a brake acknowledgement.
     SteadyTime gpio_deadline_{};
@@ -164,7 +166,8 @@ private:
     // last_direction + reverse_install → 휠 RPM 부호 결정
     float direction_to_feedback_sign(uint16_t direction, bool is_reverse_install);
 
-    // RS485 통신 끊김 처리: 오류를 발행하고 재시작까지 주행 차단
+    // 모터 알람·확정된 RS485 고장만 호스트 재부팅까지 기록한다.
+    void latch_motor_fault();
     void handle_rs485_failure(const std::string& reason = "RS485 통신 끊김");
 
     // All writes validate the exact register/value echo.
