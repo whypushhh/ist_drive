@@ -37,6 +37,8 @@ private:
     bool external_brake_enabled_;
     int brk_active_level_;
     int response_timeout_ms_;
+    uint16_t min_motor_rpm_;  // 정지 기준 및 반전 시 속도 (모터축 RPM)
+    uint16_t turn_min_rpm_{}; // 회전 중 안쪽 정지 구간 보정값 (0이면 비활성)
     int max_motor_rpm_;       // 모터 최대 RPM (감속 전)
     int stop_confirm_ms_;     // Minimum zero-input duration; normal brake also waits for the command ramp.
     int cmd_timeout_ms_;      // cmd_vel watchdog 타임아웃 [ms]
@@ -54,6 +56,7 @@ private:
 
     // --- 상태 ---
     WheelSpeeds target_speeds_{};  // m/s, protected by state_mutex_.
+    bool turn_min_active_{false};
     bool stop_requested_{true};  // All active Twist components are exactly zero.
     // feedback_wheel_rpms_: publish_feedback에서 갱신, rpm_array 토픽 퍼블리시용
     std::array<float, 4> feedback_wheel_rpms_{};

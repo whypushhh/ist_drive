@@ -17,5 +17,5 @@
     swa_up_is_low: true    # 위 true, 아래 false
     invert_vrb: false
     deadzone: 0.05
-    max_linear_mps: 2.0    # joy 모드, VRB 최대일 때 전후진 최대 속도 [m/s]
-    max_angular_radps: 1.5  # joy 모드, VRB 최대일 때 회전 최대 각속도 [rad/s]
+    max_linear_mps: 1.4    # joy 모드, VRB 최대일 때 전후진 최대 속도 [m/s]
+    max_angular_radps: 3.5  # joy 모드, VRB 최대일 때 회전 최대 각속도 [rad/s]

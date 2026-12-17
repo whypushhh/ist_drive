@@ -9,6 +9,9 @@
     wheel_radius: 0.1778  # [m]
     gear_ratio: 40
     pole_pairs: 4
+    min_motor_rpm: 50  # 정지 기준 및 방향 전환 속도. 1~49는 BL80R 매뉴얼 범위 밖의 시험값.
+    turn_min_rpm_enabled: true  # 수동·자율주행 공통. 회전 중 안쪽 바퀴의 정지 구간만 보정
+    turn_min_rpm: 50  # 진행 방향으로 유지할 모터축 RPM (min_motor_rpm 이상)
     max_motor_rpm: 3000  # BL80R manual default; still confirm the actual motor rating.
     # BL80R current limit: set P-sv manually (4..21.5A); no current-limit register.
     external_brake_enabled: false  # true only after GPIO/BRK wiring is installed
@@ -22,7 +25,7 @@
     profile_accel_mps2: 4.5  # 출발 및 반전 후 가속
     profile_decel_mps2: 5.0  # 같은 방향으로 주행 중 감속
     profile_reverse_decel_mps2: 6.0  # 방향 반전 시 0까지 감속
-    profile_stop_decel_mps2: 2.5  # cmd_vel이 0인 일반 정지
+    profile_stop_decel_mps2: 2.0  # cmd_vel이 0인 일반 정지
     profile_jerk_mps3: 30.0  # S커브 가속도 변화율 [m/s³]
     stop_confirm_ms: 40
     feedback_period_ms: 200

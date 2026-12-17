@@ -18,19 +18,21 @@ struct DriveCommand {
     uint16_t speed, direction;
 };
 
-DriveCommand drive_command(double rpm, double target_rpm, bool inverted, uint16_t last_direction)
+DriveCommand drive_command(double rpm, double target_rpm, bool inverted,
+                           uint16_t last_direction, uint16_t min_rpm, bool start_together)
 {
-    const auto speed = static_cast<uint16_t>(std::lround(std::abs(rpm)));
     const bool running = last_direction != DIR_STOP;
-    if (speed < MIN_MOTOR_RPM && (!running || std::abs(target_rpm) < MIN_MOTOR_RPM))
+    const bool below_min = std::abs(rpm) < min_rpm;
+    const bool hold_stopped = !running && !start_together;
+    if (below_min && (hold_stopped || std::abs(target_rpm) < min_rpm))
         return {0, DIR_STOP};
 
-    // SPEED precedes DIR. Cross the BL80R zero band at the lowest valid speed,
-    // including when one profile update spans the entire band.
-    const bool reverse = (speed < MIN_MOTOR_RPM ? target_rpm : rpm) < 0;
+    // Stage the minimum SPEED before reversing, even if one update crosses zero.
+    const bool reverse = (below_min ? target_rpm : rpm) < 0;
     const uint16_t direction = reverse != inverted ? DIR_REVERSE : DIR_FORWARD;
-    if (running && direction != last_direction) return {MIN_MOTOR_RPM, direction};
-    return {std::max(speed, MIN_MOTOR_RPM), direction};
+    if (running && direction != last_direction) return {min_rpm, direction};
+    const auto speed = static_cast<uint16_t>(std::lround(std::abs(rpm)));
+    return {std::max(speed, min_rpm), direction};
 }
 
 } // namespace
@@ -165,7 +167,24 @@ void MobileRS485Node::load_parameters()
     gear_ratio_ = declare_parameter<int>("gear_ratio", 20);
     wheel_radius_ = declare_parameter<double>("wheel_radius", 0.1015);
     track_width_ = declare_parameter<double>("track_width", 0.83);
+    rcl_interfaces::msg::ParameterDescriptor minimum;
+    minimum.read_only = true;
+    minimum.description = "Motor RPM for stop threshold and reversal. Below 50 is experimental.";
+    const auto min_rpm = declare_parameter<int64_t>("min_motor_rpm", MIN_MOTOR_RPM, minimum);
+    if (min_rpm < 1 || min_rpm > MIN_MOTOR_RPM)
+        throw std::invalid_argument("min_motor_rpm must be in [1, 50]");
+    min_motor_rpm_ = static_cast<uint16_t>(min_rpm);
+    if (min_motor_rpm_ < MIN_MOTOR_RPM)
+        RCLCPP_WARN(get_logger(), "min_motor_rpm=%u is below the documented BL80R minimum of 50 RPM",
+                    static_cast<unsigned>(min_motor_rpm_));
     max_motor_rpm_ = declare_parameter<int>("max_motor_rpm", 3000);
+    minimum.description = "Keep the inner wheels moving in the stop band during turns.";
+    const bool turn_enabled = declare_parameter<bool>("turn_min_rpm_enabled", true, minimum);
+    minimum.description = "Inner motor RPM when the inner wheels would stop during a turn.";
+    const auto turn_rpm = declare_parameter<int64_t>("turn_min_rpm", MIN_MOTOR_RPM, minimum);
+    if (turn_rpm < min_motor_rpm_ || turn_rpm > max_motor_rpm_)
+        throw std::invalid_argument("turn_min_rpm must be in [min_motor_rpm, max_motor_rpm]");
+    turn_min_rpm_ = turn_enabled ? static_cast<uint16_t>(turn_rpm) : 0;
     pole_pairs_ = declare_parameter<int>("pole_pairs", 4);
     // BL80R has no documented current-limit register: reject legacy overrides.
     if (get_node_parameters_interface()->get_parameter_overrides().count("current_limit_a"))
@@ -351,6 +370,8 @@ void MobileRS485Node::cmd_vel_callback(const geometry_msgs::msg::Twist::SharedPt
     stop_requested_ = zero;
     target_speeds_ = differential_speeds(msg->linear.x, msg->angular.z, track_width_,
                                          max_motor_rpm_ / motor_rpm_per_mps_);
+    turn_min_active_ = turn_min_rpm_ > 0 &&
+        keep_inner_moving(target_speeds_, motor_rpm_per_mps_, min_motor_rpm_, turn_min_rpm_);
     for (size_t i = 0; i < 4; ++i)
         if (!motor_enabled_[i]) target_speeds_[i] = 0;
     last_cmd_vel_time_ = steady_clock_.now();
@@ -472,18 +493,19 @@ void MobileRS485Node::send_commands()
 
     WheelSpeeds target_speeds{};
     std::array<bool, 4> motor_enabled{};
+    bool turn_min_active = false;
     bool watchdog_expired = false;
     bool gpio_blocked = false;
-    bool normal_stop_requested = false;
 
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
         gpio_blocked = !gpio_permits_motion(std::chrono::steady_clock::now());
         target_speeds = target_speeds_;
-        normal_stop_requested = stop_requested_;
+        turn_min_active = turn_min_active_;
         motor_enabled = motor_enabled_;
         for (size_t i = 0; i < 4; ++i)
-            if (!motor_enabled[i]) target_speeds[i] = 0;
+            if (!motor_enabled[i] || std::abs(target_speeds[i]) * motor_rpm_per_mps_ < min_motor_rpm_)
+                target_speeds[i] = 0;
         auto elapsed_ms = (steady_clock_.now() - last_cmd_vel_time_).nanoseconds() / 1000000LL;
         if (elapsed_ms > cmd_timeout_ms_) {
             watchdog_expired = true;
@@ -510,18 +532,24 @@ void MobileRS485Node::send_commands()
 
     using namespace std::chrono;
     if (brake_for_latest_stop()) return;
+    const bool normal_stop_requested = target_speeds == WheelSpeeds{};
     const auto now = steady_clock::now();
     auto profiled = advance_profile(motion_, target_speeds, limits_, normal_stop_requested,
                                     duration<double>(now - profile_time_).count());
     profile_time_ = now;
 
+    // A shared ramp reaches the outer wheel's start speed first. Release both sides together.
+    const bool start_together = turn_min_active &&
+        std::any_of(profiled.begin(), profiled.end(), [this](const WheelMotion& wheel) {
+            return std::abs(wheel.speed) * motor_rpm_per_mps_ >= min_motor_rpm_;
+        });
     std::array<uint16_t, 4> speeds{}, directions{};
     bool changed = false;
     for (size_t i = 0; i < 4; ++i) {
         if (!motor_enabled[i]) profiled[i] = {};
         const auto command = drive_command(profiled[i].speed * motor_rpm_per_mps_,
                                            target_speeds[i] * motor_rpm_per_mps_,
-                                           reverse_install_[i], last_direction_[i]);
+                                           reverse_install_[i], last_direction_[i], min_motor_rpm_, start_together);
         speeds[i] = command.speed;
         directions[i] = command.direction;
         // Continue from the low speed actually sent across a direction change.
@@ -550,6 +578,15 @@ void MobileRS485Node::send_commands()
             } else {
                 if (blocked()) { stop_all_motors(); return; }
                 acknowledged[i] = modbus_write(slave_addrs_[i], REG_SPEED, speeds[i], interval_ms);
+                // A write echo alone cannot confirm an undocumented low setpoint.
+                if (speeds[i] < MIN_MOTOR_RPM) {
+                    uint16_t stored = 0;
+                    if (!acknowledged[i] || !modbus_read(slave_addrs_[i], REG_SPEED, stored, interval_ms) ||
+                        stored != speeds[i]) {
+                        handle_rs485_failure("BL80R 저속 설정 확인 실패 addr=" + std::to_string(slave_addrs_[i]));
+                        return;
+                    }
+                }
             }
         }
         // A stop may have arrived while staging speeds for a parked start.
@@ -601,8 +638,7 @@ bool MobileRS485Node::brake_for_latest_stop()
         if (zero_command_since_ != SteadyTime{} &&
             std::chrono::steady_clock::now() - zero_command_since_ < std::chrono::milliseconds(stop_confirm_ms_))
             return false;
-        // This confirms the end of a normal stop. Below the BL80R speed floor
-        // individual wheels may already have received STOP during the ramp.
+        // Individual wheels can finish braking before the profile reaches zero.
         if (std::any_of(motion_.begin(), motion_.end(), [](WheelMotion wheel) { return wheel.speed != 0; }) ||
             std::any_of(last_speed_.begin(), last_speed_.end(),
                         [](uint16_t rpm) { return rpm != 0; }))
