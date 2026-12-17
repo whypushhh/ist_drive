@@ -4,7 +4,7 @@ set -euo pipefail
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 workspace=/home/ist/ist_drive
 mode="${1:-develop}"
-motor="${ENABLE_MOTOR:-false}"
+motor="${ENABLE_MOTOR:-true}"
 gpio="${ENABLE_GPIO:-true}"
 
 case "$mode" in

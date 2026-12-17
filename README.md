@@ -11,9 +11,7 @@
 | 호스트 명령 | 컨테이너 동작 |
 |---|---|
 | `./run.sh develop` | `ist_drive_develop_humble` 컨테이너의 대화형 Bash 셸을 엽니다. 자동 빌드·launch 없이 필요한 시점에 직접 실행합니다. |
-| `./run.sh release` | `ist_drive_release_humble` 컨테이너를 백그라운드로 시작하여 전달받은 `install`에서 수신기·모드 제어·GPIO 릴레이 노드를 실행합니다. 자동 빌드 없이 launch만 수행하며 재시작 정책은 `unless-stopped`입니다. |
-| `ENABLE_MOTOR=true ./run.sh release` | 같은 배포 구성에서 RS485 모터 노드까지 실행합니다. |
-| `ENABLE_GPIO=false ./run.sh release` | GPIO 없이 실행합니다. |
+| `./run.sh release` | `ist_drive_release_humble` 컨테이너를 백그라운드로 시작하여 전달받은 `install`에서 수신기·모드 제어·GPIO 릴레이·RS485 모터 노드를 실행합니다. 자동 빌드 없이 launch만 수행하며 재시작 정책은 `unless-stopped`입니다. |
 
 인자를 생략한 `./run.sh`는 브랜치와 관계없이 `develop`입니다. 자동 launch는
 `./run.sh release`로 실행할 때만 수행합니다. Farmily와 같이 `BUILD_TYPE`을
@@ -21,8 +19,10 @@
 launch합니다. 자동 빌드는 어느 모드에서도 수행하지 않습니다.
 `install/local_setup.bash`가 없으면 복사 안내와 함께 종료하며 빌드를 시도하지 않습니다.
 개발 모드는 `/bin/bash`를 entrypoint로 지정합니다. 기존 `joy-test`, `drive` 별칭은
-사용하지 않습니다. 수신기·컨트롤러만 자동 실행하려면
-`ENABLE_MOTOR=false ENABLE_GPIO=false ./run.sh release`를 사용합니다.
+사용하지 않습니다. 현재 `release`는 `drive.launch.py`의 기본값으로 실행하며
+`ENABLE_MOTOR`, `ENABLE_GPIO`, `SBUS_PORT`, `MOTOR_PORT` 환경 변수를 launch 인자로 전달하지 않습니다.
+수신기와 컨트롤러만 실행하려면 개발 셸에서
+`ros2 launch ist_drive_bringup drive.launch.py enable_motor:=false enable_gpio:=false`를 사용합니다.
 
 배포 로그는 `docker logs -f ist_drive_release_humble`, 개발 셸 추가 접속은
 `docker exec -it ist_drive_develop_humble bash`, 배포 셸 접속은
@@ -48,7 +48,7 @@ ros2 launch radiolink_joy radiolink_joy.launch.py sbus_port:=/dev/ttyJoy
 
 ### 통합 실행
 
-개발 셸에서 전체를 빌드한 뒤 수신기·모드 컨트롤러·GPIO 릴레이를 함께 실행합니다.
+개발 셸에서 전체를 빌드한 뒤 수신기·모드 컨트롤러·GPIO 릴레이·모터를 함께 실행합니다.
 GPIO는 먼저 아래 호스트 서비스를 설치해야 합니다. GPIO 없이 실행하려면
 `enable_gpio:=false`를 추가합니다.
 
@@ -58,19 +58,25 @@ source install/local_setup.bash
 ros2 launch ist_drive_bringup drive.launch.py sbus_port:=/dev/ttyJoy
 ```
 
-모터까지 함께 실행할 때는 `enable_motor:=true`를 추가합니다. 모드 컨트롤러 설정은 `src/ist_drive_controller/config/controller.yaml`, 모터 설정은 `src/mobile_rs485/config/motor.yaml`에서 관리합니다.
+모터 없이 실행할 때는 `enable_motor:=false`를 추가합니다. 모드 컨트롤러 설정은 `src/ist_drive_controller/config/controller.yaml`, 모터 설정은 `src/mobile_rs485/config/motor.yaml`에서 관리합니다.
 
-### J24/J25 GPIO 릴레이
+### J24/J25/J26 GPIO 릴레이
 
-`ist_gpio`는 Raspberry Pi 5에서 J24(GPIO16, 기존 K1/부저)와 J25(GPIO20, 기존
-K2/브레이크)만 제어합니다. `/ist_robotics/gpio/led_yellow`, `/ist_robotics/gpio/led_green`에
+J26(GPIO21, 기존 K3 인버터)은 `/ist_robotics/gpio/motor_brake`로 제어합니다.
+`motor_brake_active_high: false` 기준으로 **`true`는 제동(LOW), `false`는 해제(HIGH)**입니다.
+GPIO 노드 시작·정상 종료 시 제동합니다. 통합 실행에서 처음 정상 준비가 끝나면 한 번 자동 해제하고,
+오류가 발생하면 다시 제동합니다. 복구 후에는 초록불이 켜져도 새 해제 명령이 필요합니다.
+기존 GPIO 서비스는 그대로 사용합니다.
+
+J24(GPIO16, 기존 K1/부저)와 J25(GPIO20, 기존 K2/브레이크)는 LED용입니다.
+`/ist_robotics/gpio/led_yellow`, `/ist_robotics/gpio/led_green`에
 `std_msgs/msg/Bool`을 보내며 `true=ON`, `false=OFF`입니다. 단독 GPIO launch에서는
 수동 제어하고, 통합 `drive.launch.py`에서는 부팅/준비 중 노란불, 전체 준비 완료 시
 초록불, 기존 오류 판단 또는 노드 상태 보고 단절 시 노란불로 자동 표시합니다.
-시작·정상 종료 시에는 노란불 ON / 초록불 OFF입니다. 모터의 `motor/brake` 요청과 연결하지 않습니다.
-자동 표시에서는 수신기·컨트롤러와 활성화한 모터의 정상 보고를 기다리며 수동 Bool 명령은 무시합니다.
+시작·정상 종료 시에는 노란불 ON / 초록불 OFF입니다. 모터의 `motor/brake` 요청은 J26 제동에 사용합니다.
+자동 표시에서는 수신기·컨트롤러와 활성화한 모터의 정상 보고를 기다리며 수동 LED 명령만 무시합니다.
 조종기 OFF·SBUS 신호 없음·failsafe는 LED 오류 조건에서 제외합니다. 수신기 포트와
-노드가 정상이면 초록불이며, 신호가 없을 때 주행을 정지하는 기존 감시는 계속 동작합니다.
+노드가 정상이면 초록불입니다. 조종기 신호가 끊겨도 선택한 모드는 유지하며 수동 입력만 0으로 바꿉니다.
 부팅 초기 노란불은 `/boot/firmware/config.txt`에 GPIO16 HIGH/GPIO20 LOW를 한 번 설정합니다.
 정확한 설정 내용과 GPIO 출력 유지 조건은 아래 설치 안내를 참고합니다.
 
@@ -87,14 +93,25 @@ K2/브레이크)만 제어합니다. `/ist_robotics/gpio/led_yellow`, `/ist_robo
 
 `joy/requested_mode`와 `joy/swa`는 최초 상태와 값이 바뀔 때만 발행합니다. 두 토픽은 reliable/transient-local(depth=1)이므로, 늦게 접속한 구독자는 transient-local QoS로 현재 상태를 받을 수 있습니다.
 
-조이스틱 launch 터미널에는 최초 상태와 변경 시 `Requested mode: joy -> stop`, `SWA: false -> true` 형식의 INFO 로그가 표시됩니다. 최초 상태의 이전 값은 `(initial)`로 표시하며, 같은 값이 계속 수신되면 로그를 반복하지 않습니다. `ist_drive_controller`의 기존 `Drive mode: stop` 로그는 수신 감시를 반영해 실제 적용한 주행 모드를 뜻합니다.
+조이스틱 launch 터미널에는 최초 상태와 변경 시 `Requested mode: joy -> stop`, `SWA: false -> true` 형식의 INFO 로그가 표시됩니다. 최초 상태의 이전 값은 `(initial)`로 표시하며, 같은 값이 계속 수신되면 로그를 반복하지 않습니다. 컨트롤러의 `mode` 토픽과 `Drive mode` 로그는 선택한 모드를 나타냅니다.
 
 ```bash
 ros2 topic echo /ist_robotics/joy/requested_mode --qos-durability transient_local
+ros2 topic echo /ist_robotics/mode --qos-durability transient_local
 ros2 topic echo /ist_robotics/joy/swa --qos-durability transient_local
 ```
 
-`joy/channels`, `joy/cmd_vel`, `joy/heartbeat`는 새 SBUS 프레임을 처리할 때마다 발행합니다. 모드 메시지는 생존 확인에 사용하지 않습니다. 수신기는 유효 프레임이 `signal_timeout_ms`(기본 250ms) 동안 없거나 failsafe/frame-lost를 감지하면 모드를 `stop`, SWA를 `false`로 바꾸고 0속도를 발행합니다. 컨트롤러는 별도로 `joy/heartbeat`가 `radio_timeout_ms`(기본 250ms) 동안 끊기면 수동·자율주행 모두 정지합니다. 수신기와 컨트롤러는 함께 업데이트해야 합니다.
+처음 통합 실행하면 `stop`으로 시작합니다. SWB로 `navigation`을 선택하고 `/ist_robotics/mode`에서 확인한 뒤 조종기를 꺼도 자율주행을 계속합니다. 정지하려면 SWB를 가운데로 옮겨 `stop`을 선택합니다. 신호 유실 표시 없이 정상 프레임으로 들어온 SWB 값은 실제 스위치 입력으로 처리합니다. 수신기 USB 분리는 기존처럼 장치 오류로 처리하여 `stop`을 요청하고 통합 실행에서 제동합니다.
+
+| 선택 모드 | 최종 `/ist_robotics/cmd_vel` 입력 | 조종기 신호 단절 시 |
+|---|---|---|
+| `joy` | `/ist_robotics/joy/cmd_vel` | 모드 유지, 속도 0. 재연결 후 새 스틱 입력 필요 |
+| `stop` | 속도 0 | 계속 정지 |
+| `navigation` | `/ist_robotics/move_base/cmd_vel` | 모드 유지, 새 내비게이션 명령을 계속 사용 |
+
+수신기는 SBUS 프레임이 `signal_timeout_ms`(기본 250ms) 동안 없거나 failsafe/frame-lost를 감지하면 수동 속도만 0으로, SWA를 `false`로 바꾸고 마지막 SWB 선택을 유지합니다. 정상 프레임에서만 `joy/heartbeat`를 갱신합니다. 컨트롤러는 `joy`에서만 `radio_timeout_ms`(기본 250ms)를 검사합니다. 두 주행 모드 모두 선택한 속도 입력이 `command_timeout_ms`(기본 300ms) 동안 없으면 모드를 유지한 채 0속도를 발행합니다. 이 동작을 적용할 때는 `radiolink_joy`와 `ist_drive_controller`를 함께 업데이트합니다.
+
+`radiolink.yaml`의 `max_linear_mps`(1.5 m/s)와 `max_angular_radps`(1.0 rad/s)는 수동 스틱의 전후진과 회전 최대 명령입니다. 중립 영역을 제외한 스틱 비율에 각 최댓값과 VRB 비율(0~100%)을 곱합니다. 예를 들어 VRB가 50%이면 스틱을 끝까지 밀어도 전진은 0.75 m/s입니다. `navigation`에서는 이 배율을 적용하지 않고 입력의 `linear.x`(m/s), `angular.z`(rad/s)를 그대로 전달합니다.
 
 이 구성은 상태 토픽의 반복 발행을 줄이면서, 스틱을 같은 위치에 유지할 때도 속도 입력의 유효 시간을 갱신합니다. 수신기는 5ms마다 읽고 같은 읽기에 여러 프레임이 있으면 최신 값으로 합칩니다. 모터로 가는 최종 `cmd_vel`은 컨트롤러에서 50Hz로 발행합니다(모드 전환 시 0속도 즉시 발행 포함). 따라서 수신기에 별도 고정 주기 재발행 타이머를 추가하지 않습니다. 속도 명령은 volatile/depth=1로 새 구독자에게 이전 명령을 재전달하지 않습니다. SWA를 장치 제어에 연결할 때는 저장된 Bool만으로 작동하지 말고 heartbeat 타임아웃도 검사해야 수신기 프로세스 종료를 감지할 수 있습니다.
 
@@ -117,13 +134,13 @@ ros2 topic echo /ist_robotics/joy/swa --qos-durability transient_local
 | 피드백 | 0x0009. 0x0015=10(감속비 1.0)으로 설정하여 모터축 RPM을 읽고 소프트웨어에서 gear_ratio로 한 번만 나눔 |
 | 전류 제한 | 통신 레지스터 없음. P-sv로 4~21.5A 설정, 설명상 오차 약 ±10%. 모터 허용 전류에 맞춰 수동 설정. current_limit_a 지정 시 실행 거부 |
 | 가감속/극대수 | 0x0003/4는 0~10000ms, 극대수는 1~15. 초기 정지 피드백 확인 후 설정·읽기 검증. ACC/DEC 가변저항을 먼저 반시계 방향으로 0에 놓아야 통신 설정 적용 |
-| 알람 | 운전 시작 전 4대의 0x0012 응답과 알람 없음 확인. 한 대라도 알람/무응답이면 시작 차단. 운전 중 원시 코드 조회와 고장 상태 유지. LED 점멸 횟수를 레지스터 코드로 추정하지 않음 |
+| 알람 | 운전 시작 전 모터별 0x0012 확인. 한 대라도 알람을 보고하면 전체 제동 및 시작 차단. 운전 중 원시 코드 조회와 고장 상태 유지 |
 | 고장 처리 | 외부 BRK 요청을 먼저 발행하고 모든 바퀴에 STOP 시도. 실패한 정지 명령은 재시도. 고장 중 ServoControl 활성화 거부 |
 | EEPROM | 현재 값을 읽고 다를 때만 변경. 운전 중 가감속·극대수·운전 설정을 바꾸지 않음 |
 
 RS485 속도 설정값이 STOP 후에도 남을 수 있어, BL80R에서는 RUN 이전에 새 속도를 씁니다. BL40R의 DIR 먼저/SPEED 나중 순서를 그대로 적용하지 않습니다. 요청 간격 12ms·동일 드라이버 쓰기 후 40ms는 기존 코드의 보수적인 호스트 설정을 유지한 것으로, BL80R 매뉴얼이 명시한 최소 지연값은 아닙니다. 응답 timeout은 저속 통신에 맞춰 기본 100ms입니다. 방향 명령 뒤 모든 피드백을 150ms 미루던 처리는 반복 전환 시 읽기를 계속 막을 수 있어 제거했습니다. 읽기에도 동일한 요청 간격과 드라이버별 쓰기 후 대기는 적용됩니다.
 
-초기화에서 설정·정지 확인을 마친 뒤 펌웨어 버전 0x0022를 각 드라이버에서 한 번 읽어 로그와 `motor/info`에 `startup addr=1 firmware_raw=...` 형식으로 기록합니다. 버전 인코딩은 매뉴얼에 없어 읽은 정수 그대로 표시합니다. 버전 조회 실패는 경고로 남기고, 마지막으로 4대 알람을 확인한 뒤에만 주행 입력을 받습니다. 매뉴얼상 STOP도 알람을 리셋할 수 있으므로 이 검사는 초기 정지 이후의 현재 알람을 확인하며 기동 전 알람 이력 보존을 보장하지는 않습니다.
+초기화에서 설정·정지 확인을 마친 뒤 펌웨어 버전 0x0022를 각 드라이버에서 한 번 읽어 로그와 `motor/info`에 `startup addr=1 firmware_raw=...` 형식으로 기록합니다. 버전 인코딩은 매뉴얼에 없어 읽은 정수 그대로 표시합니다. 버전 조회 실패는 경고로 남기고, 해당 모터의 알람까지 확인해야 초기화 완료로 처리합니다. 응답이 없거나 설정에 실패한 모터는 구동·피드백·진단에서 제외합니다. 한 대 이상 초기화되고 보고된 알람이 없어야 시작합니다. 제외한 모터를 다시 사용하려면 연결·상태를 확인한 뒤 노드를 재시작합니다. 매뉴얼상 STOP도 알람을 리셋할 수 있으므로 이 검사는 초기 정지 이후의 현재 알람을 확인하며 기동 전 알람 이력 보존을 보장하지는 않습니다.
 
 전압 0x000B와 온도 0x000C는 각 드라이버에서 **각각 약 5초마다** 읽습니다. 총 8건을 625ms마다 한 건씩 나눠 전송하며, 첫 값들도 운전 노드 시작 후 첫 5초에 걸쳐 도착합니다. 전압·온도가 같은 시점에 측정되는 것은 아니고, 통신 대기·OS 지연으로 주기가 늘어날 수 있습니다. 별도 진단 타이머도 제어/서비스와 같은 callback group을 사용해 RS485 요청을 직렬 처리하고, 한 번의 callback에서는 한 레지스터만 읽습니다.
 
@@ -168,13 +185,13 @@ RPM 응답 한 건을 의도적으로 누락시키고 그 timeout 도중 ServoCo
 
 마지막 행은 정지 감속 150 wheel RPM/s, 휠 반지름 0.1015m의 소프트웨어 감속을 포함합니다. 2m/s는 시뮬레이션의 부하 조건이며 초기 실물 시험 속도 권장이 아닙니다. 조이스틱 중립/`stop`의 일반 0속도 명령은 이 감속을 따르고, ServoControl false는 감속 프로파일을 건너뛰고 STOP을 보냅니다. 모두 ACK 시간이며 축이 실제로 멈추는 시간은 모터·하중·브레이크에 따라 다릅니다.
 
-응답 timeout 100ms는 매번 기다리는 고정 지연이 아닙니다. 정상 응답은 바로 처리합니다. 무응답일 때는 100ms timeout과 지연 응답을 버리기 위한 100ms 정리 대기가 추가됩니다. 버스가 끊기면 같은 버스로 STOP 전달을 보장할 수 없고, 현재 BRK는 요청 토픽만 있어 물리적 제동 경로도 아직 없습니다. 19200에서 주행 제어를 수행할 수는 있지만 BL40R과 같은 응답성이나 비상 정지 성능을 검증한 상태는 아닙니다. 실물에서는 바퀴를 띄운 저속 시험으로 응답·오류·4대 방향을 확인한 뒤 부하를 올립니다.
+응답 timeout 100ms는 매번 기다리는 고정 지연이 아닙니다. 정상 응답은 바로 처리합니다. 무응답일 때는 100ms timeout과 지연 응답을 버리기 위한 100ms 정리 대기가 추가됩니다. 버스가 끊기면 같은 버스로 STOP 전달을 보장할 수 없어 J26에도 별도로 제동을 요청합니다. 실물에서는 바퀴를 띄운 저속 시험으로 응답·오류·제동·4대 방향을 확인한 뒤 부하를 올립니다.
 
 ### ServoControl과 외부 브레이크 요청
 
 서비스는 `/ist_robotics/cmd/servo_control`, 타입은 `ist_drive_interfaces/srv/ServoControl`입니다. Farmily와 요청/응답 필드는 같으며 ROS 타입 패키지 이름은 다릅니다.
 
-- `node_id`: 0=전체, 1=FL, 2=FR, 3=RL, 4=RR. Modbus 주소를 바꾸더라도 바퀴 순서를 의미합니다.
+- `node_id`: 0=초기화된 모터 전체, 1=FL, 2=FR, 3=RL, 4=RR. Modbus 주소를 바꾸더라도 바퀴 순서를 의미합니다. 초기화되지 않은 모터를 개별 지정하면 실패 응답을 반환합니다.
 - `mode`: false=비활성화/즉시 정지, true=활성화. 활성화 시에도 STOP ACK를 확인하고 과거 속도를 재사용하지 않습니다.
 - 응답: `success`, `message`. 정지 ACK 실패 시 실패 응답과 전체 고장 정지로 처리합니다.
 
@@ -183,11 +200,15 @@ ros2 service call /ist_robotics/cmd/servo_control ist_drive_interfaces/srv/Servo
 ros2 service call /ist_robotics/cmd/servo_control ist_drive_interfaces/srv/ServoControl '{node_id: 0, mode: true}'
 ```
 
-`/ist_robotics/motor/brake`는 reliable/transient-local Bool입니다. **true=브레이크 요청, false=해제 요청**이며 전기적 HIGH/LOW 의미가 아닙니다. 초기화 중·고장·전체 비활성화 시 true, 정상 초기화 완료·정상 활성화 시 false를 발행합니다. 일반 조이스틱 0 명령은 소프트웨어 감속과 RS485 STOP으로 처리합니다. MCU heartbeat는 사용하지 않으며, `ist_gpio`의 두 LED 릴레이는 이 브레이크 요청과 연결하지 않습니다.
+`/ist_robotics/motor/brake`는 모터 노드가 보내는 reliable/transient-local Bool입니다. 초기화 중·고장·전체 비활성화 시 true로 제동을 요청합니다. false는 모터 쪽에서 해제를 허용한다는 뜻입니다. 일반 조이스틱 0 명령은 소프트웨어 감속과 RS485 STOP으로 처리합니다.
 
-현재 `external_brake_enabled: false`는 아직 GPIO 배선이 없는 구성이며 0x0007=2(RS485 제어)를 사용합니다. GPIO 하드웨어 연결 후 true로 바꾸면 0x0007=0(단자+RS485, 단자 우선)으로 설정합니다. 이때 F/R 단자도 우선권을 가지므로 실제 배선과 방향 동작을 함께 확인해야 합니다. 기본 `brk_active_level: 0`은 BL80R BRK-GND 연결 시 제동인 NPN 입력에 해당합니다(매뉴얼 2~3쪽). GPIO 전압을 BRK에 직접 연결하는 것으로 가정하지 않으며, 적절한 인터페이스 회로는 별도 작업입니다.
+J26과 별도로 `external_brake_enabled: false`는 BL80R의 0x0007=2(RS485 제어)를 선택합니다. true로 바꾸면 0x0007=0(단자+RS485, 단자 우선)으로 설정합니다. 이때 F/R 단자도 우선권을 가지므로 실제 배선과 방향 동작을 함께 확인해야 합니다. 기본 `brk_active_level: 0`은 BL80R BRK-GND 연결 시 제동인 NPN 입력에 해당합니다(매뉴얼 2~3쪽).
 
-브레이크 토픽만으로 실제 핀은 바뀌지 않습니다. 향후 GPIO 구독자는 모터 노드 종료·프로세스 강제 종료도 감시해야 합니다. 현재 GPIO가 없으므로 RS485 배선 단절 시 소프트웨어 정지 전송의 도달은 보장되지 않습니다. 매뉴얼에는 별도의 통신 watchdog 레지스터가 명시되어 있지 않습니다.
+통합 실행에서 모터 고장이 발생하면 `/ist_robotics/gpio/motor_brake`에도 true를 발행합니다. GPIO는 상태 보고 단절이나 오류 시 직접 제동하며, 모터는 `/ist_robotics/gpio/drive_allowed`가 false이거나 500ms 끊기면 주행을 차단합니다. 오류 중에는 해제 명령을 무시합니다. 모터 알람·RS485 고장은 점검 및 노드 재시작이 필요합니다. 같은 부팅 중 재시작해도 고장 후 제동은 유지됩니다. 복구 후 주행 입력을 중립에 두고 수동으로 해제합니다.
+
+```bash
+ros2 topic pub --once /ist_robotics/gpio/motor_brake std_msgs/msg/Bool '{data: false}'
+```
 
 ### BL80R 유틸리티
 

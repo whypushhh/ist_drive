@@ -20,25 +20,31 @@ class FileDescriptor {
   int value_;
 };
 
+enum RelayIndex : std::size_t { kYellow, kGreen, kMotorBrake, kRelayCount };
+using RelayState = std::array<bool, kRelayCount>;
+inline constexpr RelayState kInitialState{{true, false, true}};  // Yellow, brake engaged.
+
 struct HardwareConfig {
   std::string gpio_chip;  // Empty: discover pinctrl-rp1 by label.
-  std::array<unsigned, 2> relays{{16, 20}};  // J24/K1, J25/K2; BCM numbering.
-  std::array<bool, 2> relay_active_high{{true, true}};
+  std::array<unsigned, kRelayCount> relays{{16, 20, 21}};  // J24/K1, J25/K2, J26/K3 (BCM).
+  RelayState relay_active_high{{true, true, false}};
 };
 
 class Hardware {
  public:
   explicit Hardware(const HardwareConfig &config);
   ~Hardware();
-  void setRelay(std::size_t index, bool enabled);
-  void setStatus(bool ready);
+  bool setRelay(std::size_t index, bool enabled);  // True when the output changed.
+  bool setStatus(bool ready, bool brake_engaged);  // Returns whether J26 changed.
+  bool manualReleaseRequired() const;
+  void requireManualRelease(bool required);
   bool stop() noexcept;
  private:
-  std::uint64_t relayBits(const std::array<bool, 2> &state) const;
-  void writeRelays(const std::array<bool, 2> &state);
+  std::uint64_t relayBits(const RelayState &state) const;
+  void writeRelays(const RelayState &state, std::uint64_t mask);
   HardwareConfig config_;
   FileDescriptor lock_, chip_, relays_;
-  std::array<bool, 2> state_{{true, false}};  // Yellow while starting/stopped; green only when ready.
+  RelayState state_ = kInitialState;
 };
 
 }  // namespace ist_gpio

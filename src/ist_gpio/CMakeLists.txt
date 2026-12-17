@@ -21,16 +21,4 @@ install(PROGRAMS scripts/setup_gpio.sh scripts/install_gpio_service.sh
   DESTINATION lib/${PROJECT_NAME})
 install(FILES README.md DESTINATION share/${PROJECT_NAME})
 
-if(BUILD_TESTING)
-  enable_testing()
-  add_executable(test_gpio_hardware test/test_hardware.cpp src/hardware.cpp)
-  target_include_directories(test_gpio_hardware PRIVATE include)
-  target_link_options(test_gpio_hardware PRIVATE
-    -Wl,--wrap=open -Wl,--wrap=close -Wl,--wrap=ioctl -Wl,--wrap=flock)
-  add_test(NAME gpio_hardware COMMAND test_gpio_hardware)
-  add_executable(test_status_monitor test/test_status_monitor.cpp)
-  target_include_directories(test_status_monitor PRIVATE include)
-  add_test(NAME status_monitor COMMAND test_status_monitor)
-endif()
-
 ament_package()

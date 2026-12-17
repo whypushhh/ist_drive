@@ -2,7 +2,7 @@
 <package format="3">
   <name>ist_gpio</name>
   <version>0.1.0</version>
-  <description>Raspberry Pi 5 J24/J25 relay control for IST Robotics.</description>
+  <description>Raspberry Pi 5 J24/J25/J26 relay control for IST Robotics.</description>
   <maintainer email="ist@localhost.localdomain">IST Robotics</maintainer>
   <license>Apache-2.0</license>
   <buildtool_depend>ament_cmake</buildtool_depend>

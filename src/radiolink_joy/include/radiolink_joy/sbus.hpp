@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <string>
 
 namespace radiolink_joy {
 
@@ -72,22 +73,24 @@ struct Mapping {
 };
 
 struct Controls {
-    const char* mode;
-    double linear, angular;
-    bool swa;
+    // A missing SWB reading leaves the last selection unchanged.
+    std::optional<std::string> mode;
+    double linear{}, angular{};
+    bool swa{};
 };
 
 inline Controls map_controls(const Frame& frame, const Mapping& m)
 {
+    if (frame.signal_lost) return {};
     const auto& ch = frame.channels;
     const double swb = m.axis(ch[m.swb - 1]) * (m.swb_up_is_low ? -1 : 1);
-    const bool joy = !frame.signal_lost && swb > 0.5;
-    const char* mode = joy ? "joy" : (!frame.signal_lost && swb < -0.5 ? "navigation" : "stop");
+    const bool joy = swb > 0.5;
+    const char* mode = joy ? "joy" : (swb < -0.5 ? "navigation" : "stop");
     const double vrb = m.axis(ch[m.vrb - 1]) * (m.invert_vrb ? -1 : 1);
     const double scale = (vrb + 1) / 2;
     return {mode, joy ? m.stick(ch[m.forward - 1], m.invert_forward) * m.max_linear * scale : 0,
                   joy ? m.stick(ch[m.turn - 1], m.invert_turn) * m.max_angular * scale : 0,
-                  !frame.signal_lost && m.axis(ch[m.swa - 1]) * (m.swa_up_is_low ? -1 : 1) > 0};
+                  m.axis(ch[m.swa - 1]) * (m.swa_up_is_low ? -1 : 1) > 0};
 }
 
 } // namespace radiolink_joy

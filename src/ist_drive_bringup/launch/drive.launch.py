@@ -29,5 +29,6 @@ def generate_launch_description():
                         automatic_status='true', monitor_motor=LaunchConfiguration('enable_motor'),
                         condition=IfCondition(LaunchConfiguration('enable_gpio'))),
         include_package('mobile_rs485', motor_port=LaunchConfiguration('motor_port'),
+                        require_gpio=LaunchConfiguration('enable_gpio'),
                         condition=IfCondition(LaunchConfiguration('enable_motor'))),
     ])

@@ -58,13 +58,15 @@ private:
     // feedback_wheel_rpms_: publish_feedback에서 갱신, rpm_array 토픽 퍼블리시용
     std::array<float, 4> feedback_wheel_rpms_{};
     bool have_feedback_{false};
-    std::array<bool, 4> motor_enabled_{{true, true, true, true}};
+    std::array<bool, 4> motor_initialized_{};  // Fixed at startup; unavailable drives are skipped.
+    std::array<bool, 4> motor_enabled_{};
     // 마지막으로 전송한 direction 값 (방향전환 감지 + 피드백 부호 계산에 사용)
     std::array<uint16_t, 4> last_direction_{};
     std::array<bool, 4> direction_unconfirmed_{};
     // Elapsed time must not follow NTP/system clock changes.
     rclcpp::Clock steady_clock_{RCL_STEADY_TIME};
     rclcpp::Time last_cmd_vel_time_;
+    bool received_cmd_vel_{false};
     std::atomic<bool> cmd_watchdog_expired_{false};
     std::mutex state_mutex_;
     std::atomic<bool> stopped_{false};
@@ -86,6 +88,11 @@ private:
 
     // Signed target profile is open loop; BL80R retains its internal speed loop.
     using SteadyTime = std::chrono::steady_clock::time_point;
+    // Integrated launch requires a fresh permit after GPIO has released J26.
+    bool require_gpio_{false};
+    bool gpio_permitted_{false};  // Protected by state_mutex_.
+    bool wait_for_hold_{false};   // A stale permit cannot resume motion before a brake acknowledgement.
+    SteadyTime gpio_deadline_{};
     std::array<uint16_t, 4> last_speed_{};
     bool speed_batch_unconfirmed_{false};
     std::array<float, 4> profiled_wheel_rpms_{};
@@ -107,22 +114,27 @@ private:
     rclcpp::TimerBase::SharedPtr diagnostic_timer_;
     rclcpp::TimerBase::SharedPtr health_timer_;
     rclcpp::Subscription<geometry_msgs::msg::Twist>::SharedPtr sub_cmd_vel_;
+    rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr sub_gpio_permit_;
     rclcpp::Publisher<std_msgs::msg::Float32MultiArray>::SharedPtr pub_rpm_array_;
     rclcpp::Publisher<std_msgs::msg::String>::SharedPtr pub_motor_info_;
 
     rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr pub_motor_brake_;
+    rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr pub_gpio_brake_;
     rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr pub_health_;
     rclcpp::Service<ist_drive_interfaces::srv::ServoControl>::SharedPtr srv_servo_control_;
 
     // --- 내부 메서드 ---
     void publish_brake(bool engaged);
+    void request_gpio_brake();
     void publish_health(bool force_error = false);
     void server_servo_control(
         const std::shared_ptr<ist_drive_interfaces::srv::ServoControl::Request> req,
         std::shared_ptr<ist_drive_interfaces::srv::ServoControl::Response> res);
     void load_parameters();
     bool init_motors();
+    bool init_motor(size_t wheel);
     void cmd_vel_callback(const geometry_msgs::msg::Twist::SharedPtr msg);
+    bool gpio_permits_motion(SteadyTime now) const;  // Caller holds state_mutex_.
     // Bus batch then 20ms idle; SPEED before DIR, unchanged values refreshed after 500ms.
     void bus_tick();
     void send_commands();

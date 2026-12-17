@@ -14,6 +14,9 @@
 
 namespace ist_gpio {
 namespace {
+constexpr std::uint64_t kAllRelays = (1ULL << kRelayCount) - 1;
+constexpr std::uint64_t kLedMask = (1ULL << kYellow) | (1ULL << kGreen);
+
 void check(bool ok, const std::string &operation) {
   if (!ok) throw std::runtime_error(operation + ": " + std::strerror(errno));
 }
@@ -45,11 +48,12 @@ void FileDescriptor::reset(int value) {
 }
 
 Hardware::Hardware(const HardwareConfig &config) : config_(config) {
-  // This package owns only the original K1/K2 lines. Reject duplicate/other pins.
-  if (!((config.relays[0] == 16 && config.relays[1] == 20) ||
-        (config.relays[0] == 20 && config.relays[1] == 16))) {
+  if (!((config.relays[kYellow] == 16 && config.relays[kGreen] == 20) ||
+        (config.relays[kYellow] == 20 && config.relays[kGreen] == 16))) {
     throw std::invalid_argument("led_yellow_gpio and led_green_gpio must be GPIO16 and GPIO20, without duplicates");
   }
+  if (config.relays[kMotorBrake] != 21)
+    throw std::invalid_argument("motor_brake_gpio must be GPIO21 (J26/K3)");
   lock_.reset(::open("/run/lock/ist_gpio.lock", O_RDWR | O_CLOEXEC));
   check(lock_.get() >= 0, "Open ist_gpio.lock (run install_gpio_service.sh on the host first)");
   check(::flock(lock_.get(), LOCK_EX | LOCK_NB) == 0, "ist_gpio already running or being configured");
@@ -71,16 +75,30 @@ Hardware::Hardware(const HardwareConfig &config) : config_(config) {
   request.config.num_attrs = 1;
   request.config.attrs[0].attr.id = GPIO_V2_LINE_ATTR_ID_OUTPUT_VALUES;
   request.config.attrs[0].attr.values = relayBits(state_);
-  request.config.attrs[0].mask = 3;
-  // Preserve the firmware's boot indication while taking ownership of both lines.
+  request.config.attrs[0].mask = kAllRelays;
+  // Preserve the boot LEDs and apply the brake in the same request.
   check(::ioctl(chip_.get(), GPIO_V2_GET_LINE_IOCTL, &request) == 0,
-        "Request GPIO16/20 (check pin conflicts and GPIO v2 kernel support)");
+        "Request GPIO16/20/21 (check pin conflicts and GPIO v2 kernel support)");
   relays_.reset(request.fd);
 }
 
 Hardware::~Hardware() { stop(); }
 
-std::uint64_t Hardware::relayBits(const std::array<bool, 2> &state) const {
+// The exclusively held /run/lock file survives node/container restarts within a boot.
+// Mark before releasing J26. Only a clean shutdown while healthy and released clears it.
+bool Hardware::manualReleaseRequired() const {
+  char marker{};
+  const auto size = ::pread(lock_.get(), &marker, 1, 0);
+  check(size >= 0, "Read J26 release interlock");
+  return size != 0 && marker != '0';
+}
+
+void Hardware::requireManualRelease(bool required) {
+  const char marker = required ? '1' : '0';
+  check(::pwrite(lock_.get(), &marker, 1, 0) == 1, "Save J26 release interlock");
+}
+
+std::uint64_t Hardware::relayBits(const RelayState &state) const {
   std::uint64_t bits = 0;
   for (std::size_t i = 0; i < state.size(); ++i) {
     if (state[i] == config_.relay_active_high[i]) bits |= 1ULL << i;
@@ -88,31 +106,37 @@ std::uint64_t Hardware::relayBits(const std::array<bool, 2> &state) const {
   return bits;
 }
 
-void Hardware::writeRelays(const std::array<bool, 2> &state) {
+void Hardware::writeRelays(const RelayState &state, std::uint64_t mask) {
   gpio_v2_line_values values{};
-  values.mask = 3;
-  values.bits = relayBits(state);
+  values.mask = mask;
+  values.bits = relayBits(state) & mask;
   check(::ioctl(relays_.get(), GPIO_V2_LINE_SET_VALUES_IOCTL, &values) == 0, "Write relay GPIOs");
   state_ = state;
 }
 
-void Hardware::setRelay(std::size_t index, bool enabled) {
+bool Hardware::setRelay(std::size_t index, bool enabled) {
   if (index >= state_.size()) throw std::out_of_range("Invalid relay index");
-  if (state_[index] == enabled) return;
+  if (state_[index] == enabled) return false;
   auto next = state_;
   next[index] = enabled;
-  writeRelays(next);
+  writeRelays(next, 1ULL << index);
+  return true;
 }
 
-void Hardware::setStatus(bool ready) {
-  const std::array<bool, 2> next{{!ready, ready}};
-  if (next != state_) writeRelays(next);  // Both colours change in one GPIO request.
+bool Hardware::setStatus(bool ready, bool brake_engaged) {
+  const RelayState next{{!ready, ready, brake_engaged}};
+  const bool brake_changed = brake_engaged != state_[kMotorBrake];
+  const bool leds_changed = next[kYellow] != state_[kYellow] || next[kGreen] != state_[kGreen];
+  std::uint64_t mask = leds_changed ? kLedMask : 0;
+  if (brake_changed) mask |= 1ULL << kMotorBrake;
+  if (mask) writeRelays(next, mask);
+  return brake_changed;
 }
 
 bool Hardware::stop() noexcept {
   if (relays_.get() < 0) return true;
-  // Always attempt yellow ON / green OFF, including after an uncertain write.
-  try { writeRelays({{true, false}}); return true; }
+  // Reapply the brake even after an uncertain write.
+  try { writeRelays(kInitialState, kAllRelays); return true; }
   catch (...) { return false; }
 }
 }  // namespace ist_gpio

@@ -67,7 +67,7 @@ private:
     void report_health(bool force = false)
     {
         // LED health describes the receiver node/serial device, not transmitter power.
-        // Missing frames and failsafe still stop motion through the existing path.
+        // Missing frames and failsafe clear manual input while preserving SWB.
         const bool healthy = fd_ >= 0;
         if (force || !last_health_ || *last_health_ != healthy) {
             std_msgs::msg::Bool message;
@@ -79,9 +79,9 @@ private:
 
     void publish(const Controls& controls)
     {
-        if (!last_mode_ || *last_mode_ != controls.mode) {
+        if (controls.mode && controls.mode != last_mode_) {
             std_msgs::msg::String mode;
-            mode.data = controls.mode;
+            mode.data = *controls.mode;
             mode_->publish(mode);
             RCLCPP_INFO(get_logger(), "Requested mode: %s -> %s",
                         last_mode_ ? last_mode_->c_str() : "(initial)", mode.data.c_str());
@@ -119,7 +119,7 @@ private:
         if (last_frame_ && now - *last_frame_ >= signal_timeout_) {
             last_frame_.reset();
             decoder_ = Decoder{};
-            publish({"stop", 0, 0, false});
+            publish(Controls{});  // Radio silence is not a switch movement.
         }
         if (fd_ < 0) {
             if (now < next_open_) return;
@@ -169,8 +169,7 @@ private:
         raw.data.assign(latest->channels.begin(), latest->channels.end());
         raw_->publish(raw);
         publish(map_controls(*latest, mapping_));
-        // Only decoded input renews liveness; cached switch states never do.
-        heartbeat_->publish(std_msgs::msg::Empty{});
+        if (!latest->signal_lost) heartbeat_->publish(std_msgs::msg::Empty{});
     }
 
     std::string port_;

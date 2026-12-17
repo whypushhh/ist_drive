@@ -19,7 +19,4 @@ fi
 source ./ros2_setting.sh
 source install/local_setup.bash
 
-args=("enable_motor:=${ENABLE_MOTOR:-false}" "enable_gpio:=${ENABLE_GPIO:-true}")
-if [[ -n "${SBUS_PORT:-}" ]]; then args+=("sbus_port:=$SBUS_PORT"); fi
-if [[ -n "${MOTOR_PORT:-}" ]]; then args+=("motor_port:=$MOTOR_PORT"); fi
-exec ros2 launch ist_drive_bringup drive.launch.py "${args[@]}"
+exec ros2 launch ist_drive_bringup drive.launch.py

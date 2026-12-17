@@ -19,11 +19,11 @@ public:
         mode_ = create_publisher<String>("mode", rclcpp::QoS(1).transient_local());
         health_ = create_publisher<std_msgs::msg::Bool>("health/controller", rclcpp::QoS(1).reliable());
         radio_ = create_subscription<String>("joy/requested_mode", rclcpp::QoS(1).reliable().transient_local(), [this](String::ConstSharedPtr msg) {
-            if (selector_.request(parse_mode(msg->data), Clock::now())) publish_transition();
+            if (selector_.request(parse_mode(msg->data))) publish_transition();
         });
         heartbeat_ = create_subscription<std_msgs::msg::Empty>("joy/heartbeat", 1,
             [this](std_msgs::msg::Empty::ConstSharedPtr) {
-                if (selector_.heartbeat(Clock::now())) publish_transition();
+                selector_.heartbeat(Clock::now());
             });
         joy_ = command_input("joy/cmd_vel", Mode::joy);
         nav_ = command_input("move_base/cmd_vel", Mode::navigation);
@@ -32,10 +32,6 @@ public:
             const auto now = Clock::now();
             // LED liveness is independent of radio/command availability.
             report_health(now);
-            if (selector_.expire_radio(now)) {
-                publish_transition();
-                return;
-            }
             const auto velocity = selector_.output(now);
             Twist msg;
             msg.linear.x = velocity.x;
@@ -49,7 +45,7 @@ private:
     {
         if (now - last_health_publish_ >= std::chrono::milliseconds(200)) {
             std_msgs::msg::Bool message;
-            message.data = true;  // A running control loop is ready, including radio-off stop.
+            message.data = true;  // Radio availability is independent of controller health.
             health_->publish(message);
             last_health_publish_ = now;
         }

@@ -8,6 +8,37 @@
 #include <vector>
 
 namespace ist_gpio {
+// An inhibit overrides all release commands. A release is never queued for recovery.
+class BrakeInterlock {
+ public:
+  explicit BrakeInterlock(bool auto_release) : auto_release_(auto_release) {}
+
+  void update(bool ready, bool motor_hold) {
+    blocked_ = !ready || motor_hold;
+    if (blocked_) {
+      engaged_ = true;
+    } else if (auto_release_) {
+      engaged_ = false;
+      auto_release_ = false;
+    }
+  }
+
+  bool command(bool engage) {
+    if (!engage && blocked_) return false;
+    auto_release_ = false;  // A deliberate hold at startup also cancels automatic release.
+    engaged_ = engage;
+    return true;
+  }
+
+  bool engaged() const { return engaged_; }
+  bool blocked() const { return blocked_; }
+
+ private:
+  bool auto_release_;
+  bool engaged_{true};
+  bool blocked_{true};
+};
+
 // Steady time and fresh reports are required; a cached "ready" cannot keep green on.
 class StatusMonitor {
  public:

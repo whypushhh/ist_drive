@@ -5,9 +5,9 @@
     # 아래 차체·드라이버 값은 초기 참고값. 실물 사양과 설치 방향을 확인 후 사용.
     motor_addresses: [1, 2, 3, 4]  # 앞왼쪽, 앞오른쪽, 뒤왼쪽, 뒤오른쪽
     reverse_install: [false, true, false, true]
-    track_width: 0.83  # 좌우 바퀴 중심 간격 [m]
-    wheel_radius: 0.1015  # [m]
-    gear_ratio: 20
+    track_width: 0.71  # 좌우 바퀴 중심 간격 [m]
+    wheel_radius: 0.1778  # [m]
+    gear_ratio: 40
     pole_pairs: 4
     max_motor_rpm: 3000  # BL80R manual default; still confirm the actual motor rating.
     # BL80R current limit: set P-sv manually (4..21.5A); no current-limit register.

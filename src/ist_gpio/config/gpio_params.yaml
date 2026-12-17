@@ -3,8 +3,10 @@
     gpio_chip: ""  # Raspberry Pi 5: pinctrl-rp1 라벨로 자동 탐색
     led_yellow_gpio: 16  # J24 / K1 / J101 물리 36번, NO
     led_green_gpio: 20   # J25 / K2 / J101 물리 38번, NO
+    motor_brake_gpio: 21  # J26 / K3 모터 브레이크
     led_yellow_active_high: true  # true 명령 -> GPIO HIGH -> 릴레이 ON
     led_green_active_high: true
+    motor_brake_active_high: false  # true=제동(LOW), false=해제(HIGH). 시작·종료 시 제동
     automatic_status: false  # 단독 launch: 수동 Bool. drive.launch.py에서 true로 지정
     monitor_motor: true      # 통합 launch의 enable_motor 값으로 지정
     health_timeout_ms: 2000

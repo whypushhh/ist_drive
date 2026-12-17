@@ -1,5 +1,6 @@
 #include <array>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -28,9 +29,9 @@ class GpioNode : public rclcpp::Node {
     for (std::size_t i = 0; i < subscriptions_.size(); ++i) {
       const std::string name = names_[i];
       const int pin = declare_parameter<int>(name + "_gpio", config.relays[i], descriptor);
-      if (pin != 16 && pin != 20) throw std::invalid_argument(name + "_gpio must be 16 or 20");
       config.relays[i] = static_cast<unsigned>(pin);
-      config.relay_active_high[i] = declare_parameter<bool>(name + "_active_high", true, descriptor);
+      config.relay_active_high[i] = declare_parameter<bool>(
+          name + "_active_high", config.relay_active_high[i], descriptor);
     }
     hardware_ = std::make_unique<Hardware>(config);
     // Hold the last received command; do not replay old commands after a restart.
@@ -38,23 +39,42 @@ class GpioNode : public rclcpp::Node {
     for (std::size_t i = 0; i < subscriptions_.size(); ++i) {
       const auto topic = std::string("gpio/") + names_[i];
       subscriptions_[i] = create_subscription<std_msgs::msg::Bool>(topic, qos,
-          [this, i](std_msgs::msg::Bool::ConstSharedPtr message) {
+          [this, i](std_msgs::msg::Bool::ConstSharedPtr message, const rclcpp::MessageInfo &info) {
+            if (automatic_status_ && i == kMotorBrake) {
+              // Never treat our own automatic command as a fresh operator release.
+              if (*brake_pub_ == info.get_rmw_message_info().publisher_gid) return;
+              updateStatus(message->data);
+              return;
+            }
             if (automatic_status_) {
               RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
                   "Manual LED command ignored in automatic_status mode; use standalone GPIO launch for testing");
               return;
             }
-            hardware_->setRelay(i, message->data);
-            if (state_[i] != message->data) {
-              state_[i] = message->data;
+            if (hardware_->setRelay(i, message->data)) {
               RCLCPP_INFO(get_logger(), "%s: %s", names_[i], message->data ? "ON" : "OFF");
             }
           });
       RCLCPP_INFO(get_logger(), "%s -> GPIO%u (%s), initially %s",
                   subscriptions_[i]->get_topic_name(), config.relays[i],
-                  config.relay_active_high[i] ? "active-high" : "active-low", i == 0 ? "ON" : "OFF");
+                  config.relay_active_high[i] ? "active-high" : "active-low", kInitialState[i] ? "ON" : "OFF");
     }
     if (automatic_status_) {
+      brake_pub_ = create_publisher<std_msgs::msg::Bool>("gpio/motor_brake", qos);
+      motor_hold_ = monitor_motor;
+      const bool manual_restart = monitor_motor && hardware_->manualReleaseRequired();
+      brake_ = BrakeInterlock(monitor_motor && !manual_restart);
+      if (manual_restart)
+        RCLCPP_WARN(get_logger(), "Previous run interrupted or braked: waiting for manual release after recovery");
+      if (monitor_motor) {
+        permit_pub_ = create_publisher<std_msgs::msg::Bool>("gpio/drive_allowed", qos);
+        motor_brake_sub_ = create_subscription<std_msgs::msg::Bool>(
+            "motor/brake", rclcpp::QoS(1).reliable().transient_local(),
+            [this](std_msgs::msg::Bool::ConstSharedPtr msg) {
+              motor_hold_ = msg->data;
+              updateStatus();
+            });
+      }
       std::vector<std::string> components{"radiolink", "controller"};
       if (monitor_motor) components.emplace_back("motor");
       monitor_ = std::make_unique<StatusMonitor>(components,
@@ -66,34 +86,69 @@ class GpioNode : public rclcpp::Node {
               updateStatus();
             }));
       }
-      status_timer_ = create_wall_timer(std::chrono::milliseconds(100), [this] { updateStatus(); });
+      status_timer_ = create_wall_timer(std::chrono::milliseconds(100), [this] {
+        updateStatus();
+        publishPermit();
+      });
       updateStatus();
     }
   }
 
-  bool stop() { return hardware_->stop(); }
+  bool stop() {
+    if (!hardware_->stop()) return false;
+    if (permit_pub_ && !brake_.engaged()) hardware_->requireManualRelease(false);
+    return true;
+  }
 
  private:
-  void updateStatus() {
+  void publishPermit() {
+    if (!permit_pub_) return;
+    std_msgs::msg::Bool msg;
+    msg.data = !brake_.engaged();
+    permit_pub_->publish(msg);
+  }
+
+  void updateStatus(std::optional<bool> command = std::nullopt) {
     const auto now = StatusMonitor::Clock::now();
     const bool ready = monitor_->ready(now);
-    hardware_->setStatus(ready);
-    state_ = {{!ready, ready}};
+    const bool was_blocked = brake_.blocked();
+    const bool was_engaged = brake_.engaged();
+    brake_.update(ready, motor_hold_);
+    if (command && !brake_.command(*command)) {
+      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+                          "Brake release rejected: waiting for healthy nodes and motor release");
+    }
+    if (permit_pub_ && was_engaged && !brake_.engaged()) hardware_->requireManualRelease(true);
+    // Apply locally even if DDS is disconnected. A status recovery never replays a release.
+    const bool changed = hardware_->setStatus(ready, brake_.engaged());
+    if (changed || (!was_blocked && brake_.blocked()) || last_status_.empty()) {
+      publishPermit();
+      if (!command || brake_.blocked()) {
+        std_msgs::msg::Bool msg;
+        msg.data = brake_.engaged();
+        brake_pub_->publish(msg);
+      }
+      RCLCPP_INFO(get_logger(), "J26 brake: %s", brake_.engaged() ? "ENGAGED" : "RELEASED");
+    }
     const auto reason = ready ? std::string("ready") : monitor_->pending(now);
     const auto description = reason.empty() ? std::string("waiting for stable health") : reason;
     if (description != last_status_) {
-      RCLCPP_INFO(get_logger(), "Status LEDs: yellow=%s green=%s (%s)",
-                  ready ? "OFF" : "ON", ready ? "ON" : "OFF", description.c_str());
+      RCLCPP_INFO(get_logger(), "Status LEDs: yellow=%s green=%s (%s), brake=%s",
+                  ready ? "OFF" : "ON", ready ? "ON" : "OFF", description.c_str(),
+                  brake_.engaged() ? "ENGAGED" : "RELEASED");
       last_status_ = description;
     }
   }
-  const std::array<const char *, 2> names_{{"led_yellow", "led_green"}};
+  const std::array<const char *, kRelayCount> names_{{"led_yellow", "led_green", "motor_brake"}};
   bool automatic_status_{false};
+  BrakeInterlock brake_{false};
+  bool motor_hold_{false};
+  rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr brake_pub_, permit_pub_;
+  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr motor_brake_sub_;
   std::string last_status_;
   std::unique_ptr<Hardware> hardware_;
   std::unique_ptr<StatusMonitor> monitor_;
-  std::array<bool, 2> state_{{true, false}};
-  std::array<rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr, 2> subscriptions_;
+  std::array<rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr, kRelayCount> subscriptions_;
   std::vector<rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr> health_subscriptions_;
   rclcpp::TimerBase::SharedPtr status_timer_;
 };
@@ -104,13 +159,13 @@ int main(int argc, char **argv) {
   int result = 0;
   try {
     auto node = std::make_shared<ist_gpio::GpioNode>();
-    rclcpp::spin(node);  // Serial callbacks preserve the other relay's state.
+    rclcpp::spin(node);
     if (!node->stop()) {
-      RCLCPP_ERROR(node->get_logger(), "Failed to set yellow ON / green OFF during shutdown");
+      RCLCPP_ERROR(node->get_logger(), "Failed to set yellow ON / green OFF / motor_brake ON during shutdown");
       result = 1;
     }
   } catch (const std::exception &error) {
-    // Stack unwinding attempts yellow ON / green OFF before releasing GPIO ownership.
+    // Stack unwinding attempts to restore all outputs before releasing GPIO ownership.
     RCLCPP_FATAL(rclcpp::get_logger("ist_gpio"), "%s", error.what());
     result = 1;
   }
