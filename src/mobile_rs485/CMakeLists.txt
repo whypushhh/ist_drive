@@ -28,4 +28,11 @@ install(DIRECTORY launch config DESTINATION share/${PROJECT_NAME})
 
 install(FILES LICENSE DESTINATION share/${PROJECT_NAME})
 
+if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(test_differential_drive test/test_differential_drive.cpp)
+  target_compile_features(test_differential_drive PRIVATE cxx_std_17)
+  target_include_directories(test_differential_drive PRIVATE include)
+endif()
+
 ament_package()

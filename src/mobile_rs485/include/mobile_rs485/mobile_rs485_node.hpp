@@ -40,6 +40,7 @@ private:
     int response_timeout_ms_;
     uint16_t min_motor_rpm_;  // 정지 기준 및 반전 시 속도 (모터축 RPM)
     uint16_t turn_min_rpm_{}; // 전후진 회전 시 안쪽 모터 최소 RPM (0이면 비활성)
+    double turn_priority_;    // 바퀴 속도 한도 초과 시 회전 우선 비율 [0, 1]
     int max_motor_rpm_;       // 모터 최대 RPM (감속 전)
     int stop_confirm_ms_;     // Minimum zero-input duration; normal brake also waits for the command ramp.
     int cmd_timeout_ms_;      // cmd_vel watchdog 타임아웃 [ms]

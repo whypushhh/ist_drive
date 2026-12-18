@@ -191,6 +191,10 @@ void MobileRS485Node::load_parameters()
     if (turn_rpm < min_motor_rpm_ || turn_rpm > max_motor_rpm_)
         throw std::invalid_argument("turn_min_rpm must be in [min_motor_rpm, max_motor_rpm]");
     turn_min_rpm_ = turn_enabled ? static_cast<uint16_t>(turn_rpm) : 0;
+    minimum.description = "Wheel speed saturation: 0 preserves curvature, 1 prioritizes yaw.";
+    turn_priority_ = declare_parameter<double>("turn_priority", 0.0, minimum);
+    if (!std::isfinite(turn_priority_) || turn_priority_ < 0 || turn_priority_ > 1)
+        throw std::invalid_argument("turn_priority must be in [0, 1]");
     pole_pairs_ = declare_parameter<int>("pole_pairs", 4);
     // BL80R has no documented current-limit register: reject legacy overrides.
     if (get_node_parameters_interface()->get_parameter_overrides().count("current_limit_a"))
@@ -395,14 +399,15 @@ void MobileRS485Node::cmd_vel_callback(const geometry_msgs::msg::Twist::SharedPt
         last_cmd_vel_time_ = steady_clock_.now();
         return;
     }
-    const bool zero = msg->linear.x == 0.0 && msg->angular.z == 0.0;
+    const double vx = msg->linear.x, wz = msg->angular.z;
+    const bool zero = vx == 0.0 && wz == 0.0;
     if (zero && (!stop_requested_ || zero_command_since_ == SteadyTime{})) zero_command_since_ = now;
     if (!zero) zero_command_since_ = SteadyTime{};
     stop_requested_ = zero;
-    target_speeds_ = differential_speeds(msg->linear.x, msg->angular.z, track_width_,
-                                         max_motor_rpm_ / motor_rpm_per_mps_);
+    target_speeds_ = differential_speeds(vx, wz, track_width_, max_motor_rpm_ / motor_rpm_per_mps_,
+                                         turn_priority_);
     turn_min_active_ = turn_min_rpm_ > 0 &&
-        keep_inner_moving(target_speeds_, motor_rpm_per_mps_, min_motor_rpm_, turn_min_rpm_);
+        keep_inner_moving(target_speeds_, vx, wz, motor_rpm_per_mps_, min_motor_rpm_, turn_min_rpm_);
     for (size_t i = 0; i < 4; ++i)
         if (!motor_enabled_[i]) target_speeds_[i] = 0;
     last_cmd_vel_time_ = steady_clock_.now();

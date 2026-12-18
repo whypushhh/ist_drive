@@ -10,6 +10,7 @@
     gear_ratio: 40
     pole_pairs: 4
     min_motor_rpm: 10  # 정지 기준 및 방향 전환 속도. 1~49는 BL80R 매뉴얼 범위 밖의 시험값.
+    turn_priority: 0.21  # 바퀴 속도 한도 초과 시 0.0은 기존 비율 유지, 1.0은 회전 최우선
     turn_min_rpm_enabled: false  # 수동·자율주행 공통. 전후진 회전 시 안쪽 바퀴 정지·역회전 방지
     turn_min_rpm: 50  # 진행 방향으로 유지할 모터축 RPM (min_motor_rpm 이상)
     max_motor_rpm: 3000  # BL80R manual default; still confirm the actual motor rating.
