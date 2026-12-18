@@ -12,6 +12,9 @@ using WheelSpeeds = std::array<double, 4>;
 struct ProfileLimits {
     double accel, decel, reverse_decel, stop_decel;  // m/s²
     double jerk;                                    // m/s³
+    double stop_speed{};                            // m/s at the minimum motor RPM
+    double stop_approach_speed{};                   // m/s, zero disables the low-speed ramp
+    double stop_approach_decel{};                   // m/s²
 };
 
 struct WheelMotion {
@@ -60,8 +63,30 @@ inline Motion advance_profile(const Motion& current, const WheelSpeeds& target,
         } else if (std::abs(target[i]) < std::abs(v)) {
             limit = limits.decel;
         }
-        const double approach = braking_limit(gap, 0, limits.jerk, dt);
+        // On a normal stop, ease off toward the last usable speed before the
+        // driver switches to brake mode. Keep a finite step through that band
+        // so we still cross the STOP threshold without a low-speed hold.
+        const double approach_gap = stopping && gap > limits.stop_speed
+            ? std::max(gap - limits.stop_speed, limits.stop_speed) : gap;
+        const double approach = braking_limit(approach_gap, 0, limits.jerk, dt);
         rate = std::min(rate, std::min(limit, approach) / gap);
+    }
+
+    // Start easing off BEFORE entering the low-speed band. Use the fastest
+    // wheel so a slow inside wheel cannot prolong a high-speed stop in a turn.
+    if (stopping && limits.stop_approach_speed > limits.stop_speed) {
+        double peak = 0;
+        for (const auto& wheel : current) peak = std::max(peak, std::abs(wheel.speed));
+        if (peak > limits.stop_speed) {
+            const double slow = limits.stop_approach_decel;
+            const double remaining = std::max(0.0, peak - limits.stop_approach_speed);
+            const double entry = std::max(slow, braking_limit(remaining, slow, limits.jerk, dt));
+            // Keep a quarter of the minimum speed as a finite gap so the
+            // profile crosses STOP instead of approaching it indefinitely.
+            const double final_gap = std::max(peak - limits.stop_speed, limits.stop_speed / 4);
+            const double finish = braking_limit(final_gap, 0, limits.jerk, dt);
+            rate = std::min(rate, std::min(entry, finish) / peak);
+        }
     }
 
     // Limit the largest acceleration change, including when a moving target changes direction.

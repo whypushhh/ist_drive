@@ -57,7 +57,9 @@ struct Mapping {
     int low = 172, center = 992, high = 1811;
     bool invert_forward = false, invert_turn = true, invert_vrb = false;
     bool swb_up_is_low = true, swa_up_is_low = true;
-    double deadzone = 0.05, max_linear = 0.5, max_angular = 1.0;
+    double deadzone = 0.05, endpoint_margin = 0.05;
+    double min_linear = 0.05, max_linear = 0.5;
+    double min_angular = 0.07, max_angular = 1.0;
 
     double axis(int raw) const
     {
@@ -65,10 +67,16 @@ struct Mapping {
         return std::clamp(double(raw - center) / span, -1.0, 1.0);
     }
 
+    // Allow for transmitters that fall short of the nominal SBUS endpoints.
+    double travel(double value, double start) const
+    {
+        return std::clamp((value - start) / (1 - endpoint_margin - start), 0.0, 1.0);
+    }
+
     double stick(int raw, bool invert) const
     {
         const auto x = axis(raw) * (invert ? -1 : 1);
-        return std::copysign(std::max(0.0, std::abs(x) - deadzone) / (1 - deadzone), x);
+        return std::copysign(travel(std::abs(x), deadzone), x);
     }
 };
 
@@ -87,9 +95,11 @@ inline Controls map_controls(const Frame& frame, const Mapping& m)
     const bool joy = swb > 0.5;
     const char* mode = joy ? "joy" : (swb < -0.5 ? "navigation" : "stop");
     const double vrb = m.axis(ch[m.vrb - 1]) * (m.invert_vrb ? -1 : 1);
-    const double scale = (vrb + 1) / 2;
-    return {mode, joy ? m.stick(ch[m.forward - 1], m.invert_forward) * m.max_linear * scale : 0,
-                  joy ? m.stick(ch[m.turn - 1], m.invert_turn) * m.max_angular * scale : 0,
+    const double scale = m.travel((vrb + 1) / 2, m.endpoint_margin);
+    const double linear_limit = m.min_linear + (m.max_linear - m.min_linear) * scale;
+    const double angular_limit = m.min_angular + (m.max_angular - m.min_angular) * scale;
+    return {mode, joy ? m.stick(ch[m.forward - 1], m.invert_forward) * linear_limit : 0,
+                  joy ? m.stick(ch[m.turn - 1], m.invert_turn) * angular_limit : 0,
                   m.axis(ch[m.swa - 1]) * (m.swa_up_is_low ? -1 : 1) > 0};
 }
 

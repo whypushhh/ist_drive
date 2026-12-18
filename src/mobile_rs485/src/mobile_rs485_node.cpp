@@ -116,26 +116,31 @@ MobileRS485Node::MobileRS485Node()
     profile_time_ = std::chrono::steady_clock::now();
     feedback_deadlines_.fill(profile_time_ + std::chrono::milliseconds(FEEDBACK_TIMEOUT_MS));
 
-    cmd_timer_ = this->create_wall_timer(
-        std::chrono::milliseconds(20),
-        std::bind(&MobileRS485Node::bus_tick, this));
-
+    // Yield to other callbacks between frames. This wake-up fits inside the
+    // inter-frame gap and does not set the speed or RPM sampling period.
+    cmd_timer_ = create_wall_timer(std::chrono::milliseconds(2), [this] {
+        bus_tick();
+        cmd_timer_->reset();
+    });
+    servo_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
     srv_servo_control_ = create_service<ist_drive_interfaces::srv::ServoControl>(
         "cmd/servo_control", std::bind(&MobileRS485Node::server_servo_control, this,
-                                     std::placeholders::_1, std::placeholders::_2));
-    // Same mutually-exclusive group as the bus timer and ServoControl: no
-    // concurrent serial traffic. One read (not an 8-read burst) per 625ms.
-    diagnostic_timer_ = create_wall_timer(std::chrono::milliseconds(625),
-        std::bind(&MobileRS485Node::publish_diagnostic, this));
+                                     std::placeholders::_1, std::placeholders::_2),
+        rmw_qos_profile_services_default, servo_group_);
     if (!require_gpio_) publish_brake(false);
     next_feedback_ = std::chrono::steady_clock::now();
-    health_timer_ = create_wall_timer(std::chrono::milliseconds(200), [this] { publish_health(); });
+    next_alarm_ = next_feedback_;
+    next_diagnostic_ = next_feedback_ + std::chrono::milliseconds(625);
+    health_timer_ = create_wall_timer(std::chrono::milliseconds(200), [this] {
+        std::lock_guard<std::mutex> owner(bus_mutex_);
+        publish_health();
+    });
 
     RCLCPP_INFO(this->get_logger(),
         "BL80R ACC/DEC=%d/%d ms, profile accel=%.2f decel=%.2f reverse=%.2f stop=%.2f m/s², "
-        "jerk=%.2f m/s³, request_interval_ms=%d, feedback target=%dms",
+        "jerk=%.2f m/s³, request_interval_ms=%d, motor_recovery_ms=%d, feedback target=%dms",
         accel_time_ms_, decel_time_ms_, limits_.accel, limits_.decel, limits_.reverse_decel,
-        limits_.stop_decel, limits_.jerk, request_interval_ms(), feedback_period_ms_);
+        limits_.stop_decel, limits_.jerk, request_interval_ms(), motor_recovery_ms(), feedback_period_ms_);
 }
 
 MobileRS485Node::~MobileRS485Node()
@@ -179,9 +184,9 @@ void MobileRS485Node::load_parameters()
         RCLCPP_WARN(get_logger(), "min_motor_rpm=%u is below the documented BL80R minimum of 50 RPM",
                     static_cast<unsigned>(min_motor_rpm_));
     max_motor_rpm_ = declare_parameter<int>("max_motor_rpm", 3000);
-    minimum.description = "Keep the inner wheels moving in the stop band during turns.";
+    minimum.description = "Prevent the inner wheels from stopping or reversing during moving turns.";
     const bool turn_enabled = declare_parameter<bool>("turn_min_rpm_enabled", true, minimum);
-    minimum.description = "Inner motor RPM when the inner wheels would stop during a turn.";
+    minimum.description = "Minimum inner motor RPM during forward and reverse turns.";
     const auto turn_rpm = declare_parameter<int64_t>("turn_min_rpm", MIN_MOTOR_RPM, minimum);
     if (turn_rpm < min_motor_rpm_ || turn_rpm > max_motor_rpm_)
         throw std::invalid_argument("turn_min_rpm must be in [min_motor_rpm, max_motor_rpm]");
@@ -202,9 +207,11 @@ void MobileRS485Node::load_parameters()
     interval.description = "Minimum time between request starts [ms]. Frame gap and motor recovery still apply.";
     interval.integer_range.resize(1);
     interval.integer_range[0].from_value = 0;
-    interval.integer_range[0].to_value = MOTOR_RECOVERY_MS;
+    interval.integer_range[0].to_value = 40;
     interval.integer_range[0].step = 1;
     declare_parameter<int>("request_interval_ms", FIXED_REQUEST_INTERVAL_MS, interval);
+    interval.description = "Minimum delay from write completion to the next request to that drive (ms).";
+    declare_parameter<int>("motor_recovery_ms", 40, interval);
     accel_time_ms_ = declare_parameter<int>("accel_time_ms", 50);
     decel_time_ms_ = declare_parameter<int>("decel_time_ms", 50);
     feedback_period_ms_ = declare_parameter<int>("feedback_period_ms", 200);
@@ -236,6 +243,7 @@ void MobileRS485Node::load_parameters()
     limits_.accel = rate("profile_accel_mps2", "profile_accel_rpm_s", 1.33);
     limits_.decel = rate("profile_decel_mps2", "profile_decel_rpm_s", limits_.accel);
     limits_.stop_decel = rate("profile_stop_decel_mps2", "profile_stop_decel_rpm_s", 1.59);
+    limits_.stop_speed = min_motor_rpm_ / motor_rpm_per_mps_;
     limits_.reverse_decel = declare_parameter<double>("profile_reverse_decel_mps2", limits_.decel);
     limits_.jerk = declare_parameter<double>("profile_jerk_mps3", 30.0);
     const auto positive = [](double x) { return std::isfinite(x) && x > 0; };
@@ -245,6 +253,18 @@ void MobileRS485Node::load_parameters()
     if (!positive(limits_.stop_decel) || !positive(limits_.jerk) ||
         !(positive(limits_.reverse_decel) || (driver_only && limits_.reverse_decel == 0)))
         throw std::invalid_argument("Invalid stop/reverse deceleration or jerk");
+    rcl_interfaces::msg::ParameterDescriptor approach;
+    approach.read_only = true;
+    const auto approach_rpm = declare_parameter<int64_t>("profile_stop_approach_rpm", 0, approach);
+    limits_.stop_approach_decel = declare_parameter<double>("profile_stop_approach_decel_mps2", 0.25, approach);
+    if (approach_rpm != 0 && (approach_rpm <= min_motor_rpm_ || approach_rpm > max_motor_rpm_))
+        throw std::invalid_argument("profile_stop_approach_rpm must be 0 or in (min_motor_rpm, max_motor_rpm]");
+    if (!positive(limits_.stop_approach_decel))
+        throw std::invalid_argument("profile_stop_approach_decel_mps2 must be finite and positive");
+    limits_.stop_approach_speed = approach_rpm / motor_rpm_per_mps_;
+    if (approach_rpm != 0)
+        RCLCPP_INFO(get_logger(), "Normal stop approach: %d motor RPM, %.3f m/s²",
+                    static_cast<int>(approach_rpm), limits_.stop_approach_decel);
     last_direction_.fill(DIR_STOP);
 
     RCLCPP_INFO(this->get_logger(),
@@ -348,6 +368,12 @@ bool MobileRS485Node::gpio_permits_motion(SteadyTime now) const
                               pending_release_ == SteadyTime{});
 }
 
+bool MobileRS485Node::drive_blocked()
+{
+    return !gpio_permits_motion(std::chrono::steady_clock::now()) ||
+        (steady_clock_.now() - last_cmd_vel_time_).nanoseconds() / 1000000LL > cmd_timeout_ms_;
+}
+
 void MobileRS485Node::cmd_vel_callback(const geometry_msgs::msg::Twist::SharedPtr msg)
 {
     const auto now = std::chrono::steady_clock::now();
@@ -429,14 +455,19 @@ void MobileRS485Node::server_servo_control(
         res->message = "Invalid node_id: expected 0 (all), 1 FL, 2 FR, 3 RL, 4 RR";
         return;
     }
-    if (req->mode && (motor_alarm_active_ || rs485_failed_ || stopped_)) {
-        res->success = false;
-        res->message = "Motor/communication fault. Inspect and reboot the host.";
-        return;
-    }
     if (req->node_id != 0 && !motor_initialized_[req->node_id - 1]) {
         res->success = false;
         res->message = "Motor was not initialized; restart after connecting it";
+        return;
+    }
+    // This service has its own mutually exclusive group. Announce a disable
+    // before waiting for bus ownership so a long batch can yield after a frame.
+    disable_pending_.store(!req->mode);
+    std::lock_guard<std::mutex> owner(bus_mutex_);
+    disable_pending_.store(false);
+    if (req->mode && (motor_alarm_active_ || rs485_failed_ || stopped_)) {
+        res->success = false;
+        res->message = "Motor/communication fault. Inspect and reboot the host.";
         return;
     }
     std::array<bool, 4> selection{};
@@ -458,6 +489,7 @@ void MobileRS485Node::server_servo_control(
         res->message = "Motor stop command was not acknowledged";
         return;
     }
+    if (all_stops_confirmed()) speed_batch_unconfirmed_ = false;
     bool all_disabled;
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
@@ -473,23 +505,131 @@ void MobileRS485Node::server_servo_control(
 
 void MobileRS485Node::bus_tick()
 {
+    using namespace std::chrono;
+    std::unique_lock<std::mutex> owner(bus_mutex_, std::try_to_lock);
+    if (!owner || disable_pending_) return;
     if (stopped_) {
         // A USB/bus interruption may also lose the first brake request.
-        if (speed_batch_unconfirmed_ ||
-            std::any_of(direction_unconfirmed_.begin(), direction_unconfirmed_.end(), [](bool x) { return x; }))
-            stop_all_motors();
-        cmd_timer_->reset();
+        if (speed_batch_unconfirmed_ || !all_stops_confirmed()) stop_all_motors();
         return;
     }
-    send_commands();
-    // Once the complete zero-command batch has been acknowledged, apply the
-    // holding brake before feedback, provided the latest input still requests stop.
-    if (!stopped_) brake_for_latest_stop();
-    if (!stopped_) publish_feedback();
-    // A serial batch exceeds 20ms. An always-ready timer can starve services
-    // in this mutually-exclusive callback group until the cmd watchdog expires.
-    // Rearm from completion so ServoControl gets an execution window.
-    cmd_timer_->reset();
+
+    const auto now = steady_clock::now();
+    bool zero, blocked;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        zero = stop_requested_;
+        blocked = drive_blocked();
+    }
+    const bool priority = (zero && !previous_stop_) ||
+        ((blocked || motor_alarm_active_) && (speed_batch_unconfirmed_ || !all_stops_confirmed()));
+    if (!priority && !check_feedback_deadlines(now)) return;
+
+    // Reserve two read opportunities per four SPEED writes even when the bus
+    // is slow. Give the slot back after a timeout or as soon as a stop arrives.
+    constexpr auto command_period = milliseconds(100);
+    constexpr auto idle_period = milliseconds(20);
+    constexpr auto max_slip = milliseconds(12);
+    const auto poll = priority ? Poll::None : select_poll(now);
+    const bool owe_poll = !zero && wrote_commands_ && poll != Poll::None &&
+        ((polls_since_write_ < 2 && now < last_speed_batch_ + command_period) ||
+         (poll == Poll::Rpm && now < next_command_ + max_slip));
+    if (priority || (now >= next_command_ && !owe_poll)) {
+        previous_stop_ = zero;
+        const auto before = transactions_;
+        send_commands();
+        if (stopped_ || disable_pending_) return;
+        brake_for_latest_stop();
+        const bool wrote = transactions_ != before;
+        const bool active = wrote && !all_stops_confirmed();
+        // Anchor to start times. Never replay missed slots after a timeout.
+        const auto start = active && wrote_commands_ && !priority
+            ? std::max(next_command_, now - max_slip) : now;
+        next_command_ = start + (active ? command_period : idle_period);
+        wrote_commands_ = active;
+        polls_since_write_ = rpm_since_write_ = 0;
+        if (wrote || priority || stopped_) return;
+    }
+
+    if (disable_pending_ || poll == Poll::None) return;
+    // Defer long waits to the next tick. Recheck the inputs at the frame
+    // boundary, including a stop received during the inter-frame gap.
+    const auto wheel = poll == Poll::Rpm ? next_feedback_wheel() :
+        (poll == Poll::Alarm ? alarm_index_ : diagnostic_index_ / 2);
+    const auto interval = request_interval_ms();
+    const auto ready = request_ready_at(wheel, interval);
+    if (ready > now + milliseconds(FRAME_GAP_MS)) return;
+    if (zero && wrote_commands_ && now + std::max(idle_period, milliseconds(interval)) > next_command_)
+        return;
+    std::this_thread::sleep_until(ready);
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        if (disable_pending_ || (stop_requested_ && !zero) || (!blocked && drive_blocked())) return;
+    }
+    switch (poll) {
+        case Poll::Rpm:
+            publish_feedback();
+            ++rpm_since_write_;
+            break;
+        case Poll::Alarm:
+            poll_alarm();
+            break;
+        case Poll::Diagnostic:
+            next_diagnostic_ = std::max(next_diagnostic_ + milliseconds(625), now + milliseconds(300));
+            publish_diagnostic();
+            break;
+        case Poll::None:
+            return;
+    }
+    ++polls_since_write_;
+}
+
+size_t MobileRS485Node::next_feedback_wheel() const
+{
+    // init_motors requires at least one drive. The cursor always points to
+    // an initialized drive or to zero at the start of a round.
+    size_t i = feedback_index_;
+    while (!motor_initialized_[i]) ++i;
+    return i;
+}
+
+MobileRS485Node::Poll MobileRS485Node::select_poll(SteadyTime now) const
+{
+    using namespace std::chrono;
+    // Avoid sleeping on a recently written address if another poll is ready.
+    const auto ready = [&](size_t i) {
+        return request_ready_at(i, request_interval_ms()) <= now + milliseconds(FRAME_GAP_MS);
+    };
+    const bool alarm = now >= next_alarm_;
+    const bool diagnostic = now >= next_diagnostic_;
+    const auto wheel = next_feedback_wheel();
+    // Allow an early start within a write slot, without shortening the minimum
+    // round interval or advancing the long-term 200 ms schedule.
+    const auto lookahead = wrote_commands_ ? milliseconds(30) : milliseconds(0);
+    const bool rpm = (!wrote_commands_ || rpm_since_write_ < 2) &&
+        (feedback_index_ || (now + lookahead >= next_feedback_ &&
+          now >= feedback_round_start_ + milliseconds(MIN_FEEDBACK_PERIOD_MS)));
+
+    // Bound deferral of housekeeping, including when a busy bus continually
+    // writes the same address. Never defer a drive near its feedback deadline.
+    if (rpm && !all_stops_confirmed() && feedback_deadlines_[wheel] < now + milliseconds(600))
+        return Poll::Rpm;
+    const auto alarm_due = next_alarm_ + milliseconds(100);
+    const auto diagnostic_due = next_diagnostic_ + milliseconds(150);
+    if (now >= std::min(alarm_due, diagnostic_due)) {
+        const bool alarm_first = alarm_due <= diagnostic_due;
+        const auto address = alarm_first ? alarm_index_ : diagnostic_index_ / 2;
+        // Spend the first read on RPM while the overdue drive recovers.
+        // The second opportunity remains available for the overdue read.
+        if (wrote_commands_ && !polls_since_write_ && rpm && ready(wheel) && !ready(address))
+            return Poll::Rpm;
+        return alarm_first ? Poll::Alarm : Poll::Diagnostic;
+    }
+    if (rpm && ready(wheel)) return Poll::Rpm;
+    if (alarm && ready(alarm_index_)) return Poll::Alarm;
+    if (diagnostic && ready(diagnostic_index_ / 2)) return Poll::Diagnostic;
+    if (rpm && wrote_commands_ && polls_since_write_ < 2 && now >= next_command_) return Poll::Rpm;
+    return Poll::None;
 }
 
 void MobileRS485Node::send_commands()
@@ -566,25 +706,60 @@ void MobileRS485Node::send_commands()
         now - last_speed_batch_ >= milliseconds(500)) {
         const int interval_ms = request_interval_ms();
         std::array<bool, 4> acknowledged{};
-        // The input callback can revoke permission while an earlier write waits for its ACK.
-        // Check between frames so the rest of a batch cannot start more wheels after a hold.
-        const auto blocked = [this] {
-            std::lock_guard<std::mutex> lock(state_mutex_);
-            return !gpio_permits_motion(std::chrono::steady_clock::now()) ||
-                (steady_clock_.now() - last_cmd_vel_time_).nanoseconds() / 1000000LL > cmd_timeout_ms_;
+        // A new neutral command abandons this target, not the deceleration ramp.
+        // Retain acknowledged changes below so a partial batch is never replayed.
+        const auto interrupted = [this, normal_stop_requested](bool verifying_speed = false) {
+            bool blocked, neutral;
+            {
+                std::lock_guard<std::mutex> lock(state_mutex_);
+                blocked = drive_blocked();
+                neutral = stop_requested_ && !normal_stop_requested && !verifying_speed;
+            }
+            if (blocked) { stop_all_motors(); return true; }
+            if (!disable_pending_ && !neutral) return false;
+            speed_batch_unconfirmed_ = true;
+            return true;
         };
-        // Stage all speeds first, then changed directions. This preserves
-        // SPEED-before-RUN and overlaps the per-drive 40ms recovery waits.
-        for (size_t i = 0; i < 4; ++i) {
+        const auto cancel_before_frame = [&](size_t i, bool verifying_speed = false) {
+            const auto ready = request_ready_at(i, interval_ms);
+            // No stale SPEED or RUN after a stop during a same-drive wait.
+            while (steady_clock::now() < ready) {
+                if (interrupted(verifying_speed)) return true;
+                std::this_thread::sleep_until(std::min(ready, steady_clock::now() + milliseconds(FRAME_GAP_MS)));
+            }
+            return interrupted(verifying_speed);
+        };
+        // Write the next RPM pair first so its recovery overlaps the other
+        // two writes. Keep SPEED-before-RUN and the original transition order.
+        // At short recovery times leave the order fixed for even write spacing.
+        const bool rotate = !changed && !normal_stop_requested && !speed_batch_unconfirmed_ &&
+            motor_recovery_ms() > std::max(20, interval_ms);
+        const size_t first = rotate ? next_feedback_wheel() : 0;
+        for (size_t offset = 0; offset < speeds.size(); ++offset) {
+            const size_t i = (first + offset) % speeds.size();
             if (!motor_initialized_[i]) continue;
             if (speeds[i] == 0) {
+                if (interrupted()) return;
                 acknowledged[i] = (last_direction_[i] == DIR_STOP && !direction_unconfirmed_[i]) ||
                                   write_direction(i, DIR_STOP, interval_ms);
+                if (!acknowledged[i]) {
+                    handle_rs485_failure("STOP failed addr=" + std::to_string(slave_addrs_[i]));
+                    return;
+                }
+                last_speed_[i] = 0;
+                motion_[i] = {};
             } else {
-                if (blocked()) { stop_all_motors(); return; }
+                if (cancel_before_frame(i)) return;
                 acknowledged[i] = modbus_write(slave_addrs_[i], REG_SPEED, speeds[i], interval_ms);
-                // A write echo alone cannot confirm an undocumented low setpoint.
+                if (acknowledged[i] && last_direction_[i] != DIR_STOP) {
+                    last_speed_[i] = speeds[i];
+                    motion_[i] = directions[i] == last_direction_[i] ? profiled[i] :
+                        WheelMotion{std::copysign(speeds[i] / motor_rpm_per_mps_, motion_[i].speed), 0};
+                }
+                // A sub-50 RPM write includes a mandatory register check. Finish
+                // it before a normal ramp to zero, but yield to a safety stop.
                 if (speeds[i] < MIN_MOTOR_RPM) {
+                    if (acknowledged[i] && cancel_before_frame(i, true)) return;
                     uint16_t stored = 0;
                     if (!acknowledged[i] || !modbus_read(slave_addrs_[i], REG_SPEED, stored, interval_ms) ||
                         stored != speeds[i]) {
@@ -601,7 +776,7 @@ void MobileRS485Node::send_commands()
             if (!motor_initialized_[i]) continue;
             bool ok = acknowledged[i];
             if (ok && speeds[i] != 0 && (directions[i] != last_direction_[i] || direction_unconfirmed_[i])) {
-                if (blocked()) { stop_all_motors(); return; }
+                if (cancel_before_frame(i)) return;
                 ok = write_direction(i, directions[i], interval_ms);
                 if (!ok) {
                     // The new SPEED may already be running in either direction.
@@ -629,6 +804,7 @@ void MobileRS485Node::send_commands()
             }
             speed_write_failures_[i] = 0;
             last_speed_[i] = speeds[i];
+            motion_[i] = profiled[i];
         }
         last_speed_batch_ = steady_clock::now();
     }
@@ -691,11 +867,8 @@ bool MobileRS485Node::write_direction(size_t wheel, uint16_t direction, int inte
     return ok;
 }
 
-void MobileRS485Node::publish_feedback()
+bool MobileRS485Node::check_feedback_deadlines(SteadyTime now)
 {
-    if (stopped_) return;
-
-    const auto now = std::chrono::steady_clock::now();
     if (!all_stops_confirmed()) {
         for (size_t i = 0; i < feedback_deadlines_.size(); ++i) {
             if (!motor_initialized_[i]) continue;
@@ -705,42 +878,46 @@ void MobileRS485Node::publish_feedback()
             handle_rs485_failure("모터 RPM 피드백 1500ms 초과 addr=" + std::to_string(slave_addrs_[i]) +
                 " overdue_ms=" + std::to_string(overdue) +
                 " bus_failures=" + std::to_string(transaction_failures_));
-            return;
+            return false;
         }
     }
-    // transact() already enforces per-drive write recovery and bus request spacing.
-    // A global 150 ms delay after every DIR write can starve reads on a healthy bus.
-    // At most ONE read transaction per bus callback. Spread alarm reads over
-    // the four drives (~2s total), instead of delaying control with eight reads.
-    if (feedback_index_ == 0 && now >= next_alarm_) {
-        const auto i = alarm_index_;
-        alarm_index_ = (alarm_index_ + 1) % 4;
-        next_alarm_ = now + std::chrono::milliseconds(500);
-        if (!motor_initialized_[i]) return;
-        uint16_t code = 0;
-        if (modbus_read(slave_addrs_[i], REG_ALARM_CODE, code, request_interval_ms())) {
-            if (code && !motor_alarm_active_.exchange(true)) {
-                latch_motor_fault();
-                publish_health(true);
-                RCLCPP_ERROR(get_logger(), "BL80R alarm addr=%u code=0x%04X", slave_addrs_[i], code);
-                stop_all_motors();
-            }
-            std_msgs::msg::String info;
-            info.data = "addr=" + std::to_string(slave_addrs_[i]) +
-                (code ? " BL80R alarm code " + std::to_string(code) : " No Error");
-            pub_motor_info_->publish(info);
+    return true;
+}
+
+void MobileRS485Node::poll_alarm()
+{
+    using namespace std::chrono;
+    const auto now = steady_clock::now();
+    const auto i = alarm_index_;
+    alarm_index_ = (alarm_index_ + 1) % 4;
+    next_alarm_ = std::max(next_alarm_ + milliseconds(500), now + milliseconds(250));
+    if (!motor_initialized_[i]) return;
+    uint16_t code = 0;
+    if (modbus_read(slave_addrs_[i], REG_ALARM_CODE, code, request_interval_ms())) {
+        if (code && !motor_alarm_active_.exchange(true)) {
+            latch_motor_fault();
+            publish_health(true);
+            RCLCPP_ERROR(get_logger(), "BL80R alarm addr=%u code=0x%04X", slave_addrs_[i], code);
+            stop_all_motors();
         }
-        return;
+        std_msgs::msg::String info;
+        info.data = "addr=" + std::to_string(slave_addrs_[i]) +
+            (code ? " BL80R alarm code " + std::to_string(code) : " No Error");
+        pub_motor_info_->publish(info);
     }
+}
+
+void MobileRS485Node::publish_feedback()
+{
+    const auto now = std::chrono::steady_clock::now();
     if (feedback_index_ == 0) {
-        if (now < next_feedback_) return;
+        feedback_round_failed_ = false;
         // Keep Farmily's polling schedule, skipping missed slots on a busy bus.
         feedback_round_start_ = now;
         next_feedback_ = std::max(next_feedback_ + std::chrono::milliseconds(feedback_period_ms_),
                                   now + std::chrono::milliseconds(MIN_FEEDBACK_PERIOD_MS));
     }
-    while (!motor_initialized_[feedback_index_]) ++feedback_index_;
-    const auto i = feedback_index_;
+    const auto i = next_feedback_wheel();
     uint16_t raw = 0;
     const bool fresh = modbus_read(slave_addrs_[i], REG_FEEDBACK_SPEED, raw, request_interval_ms());
     if (fresh) {
@@ -763,13 +940,16 @@ void MobileRS485Node::publish_feedback()
                 return;
             }
         }
-        do { ++feedback_index_; }
-        while (feedback_index_ < 4 && !motor_initialized_[feedback_index_]);
-        if (feedback_index_ < 4) return;
+    } else {
+        feedback_round_failed_ = true;
     }
+    // A failed address must not prevent later drives from being checked.
+    feedback_index_ = i + 1;
+    while (feedback_index_ < 4 && !motor_initialized_[feedback_index_]) ++feedback_index_;
+    if (feedback_index_ < 4) return;
     feedback_index_ = 0;
     auto wheel_rpms = pending_feedback_;
-    if (fresh) {
+    if (!feedback_round_failed_) {
         have_feedback_ = true;
         rs485_consec_fail_ = 0;  // 성공 시 카운터 초기화
         std::lock_guard<std::mutex> lock(state_mutex_);
@@ -834,7 +1014,11 @@ void MobileRS485Node::publish_diagnostic()
 bool MobileRS485Node::stop_selected_motors_brake(const std::array<bool, 4>& selection)
 {
     bool all_ok = true;
-    for (size_t i = 0; i < selection.size(); ++i) {
+    std::array<size_t, 4> order{0, 1, 2, 3};
+    std::stable_sort(order.begin(), order.end(), [this](size_t a, size_t b) {
+        return last_write_time_[a] < last_write_time_[b];
+    });
+    for (const auto i : order) {
         if (!selection[i] || !motor_initialized_[i]) continue;
         const bool ok = write_direction(i, DIR_STOP, FIXED_REQUEST_INTERVAL_MS);
         if (ok) {
@@ -875,6 +1059,19 @@ int MobileRS485Node::request_interval_ms() const
     return static_cast<int>(get_parameter("request_interval_ms").as_int());
 }
 
+int MobileRS485Node::motor_recovery_ms() const
+{
+    return static_cast<int>(get_parameter("motor_recovery_ms").as_int());
+}
+
+MobileRS485Node::SteadyTime MobileRS485Node::request_ready_at(size_t wheel, int interval_ms) const
+{
+    using namespace std::chrono;
+    return std::max({last_request_ + milliseconds(interval_ms),
+                     last_completed_ + milliseconds(FRAME_GAP_MS),
+                     last_write_time_[wheel] + milliseconds(motor_recovery_ms())});
+}
+
 bool MobileRS485Node::modbus_write(uint8_t addr, uint16_t reg, uint16_t val, int interval_ms)
 {
     return transact(addr, reg, val, true, interval_ms);
@@ -889,14 +1086,11 @@ bool MobileRS485Node::modbus_read(uint8_t addr, uint16_t reg, uint16_t& val, int
 bool MobileRS485Node::transact(uint8_t addr, uint16_t reg, uint16_t& val, bool write, int interval_ms)
 {
     using namespace std::chrono;
-    std::lock_guard<std::mutex> lock(serial_mutex_);
     const auto it = std::find(slave_addrs_.begin(), slave_addrs_.end(), addr);
     const auto i = static_cast<size_t>(it - slave_addrs_.begin());
     // Conservative host pacing, not a BL80R-specified minimum. No hidden retries.
-    auto ready = last_request_ + milliseconds(interval_ms);
-    if (i < 4) ready = std::max(ready, last_write_time_[i] + milliseconds(MOTOR_RECOVERY_MS));
-    serial_.inter_frame_delay();
-    std::this_thread::sleep_until(ready);
+    if (it == slave_addrs_.end()) return false;
+    std::this_thread::sleep_until(request_ready_at(i, interval_ms));
     serial_.flush_input();
     const auto frame = write ? make_write_frame(addr, reg, val) : make_read_frame(addr, reg);
     uint8_t response[8]{};
@@ -906,11 +1100,12 @@ bool MobileRS485Node::transact(uint8_t addr, uint16_t reg, uint16_t& val, bool w
     ok = write ? (n == 8 && std::equal(frame.begin(), frame.end(), response)) :
          parse_read_response(response, static_cast<size_t>(n), addr, val);
     const auto completed = steady_clock::now();
-    if (write && i < 4) last_write_time_[i] = completed;
+    last_completed_ = completed;
+    if (write) last_write_time_[i] = completed;
     ++transactions_;
     if (!ok) {
         ++transaction_failures_;
-        if (i < 4 && motor_initialized_[i]) {
+        if (motor_initialized_[i]) {
             RCLCPP_WARN(get_logger(), "RS485 %s failed addr=%u reg=0x%04X bytes=%d elapsed_ms=%.1f timeout_ms=%d",
                         write ? "WRITE" : "READ", addr, reg, n,
                         duration<double, std::milli>(completed - last_request_).count(), response_timeout_ms_);

@@ -7,7 +7,8 @@ int main(int argc, char* argv[])
 
     try {
         auto node = std::make_shared<mobile_rs485::MobileRS485Node>();
-        rclcpp::executors::MultiThreadedExecutor executor(rclcpp::ExecutorOptions(), 2);
+        // Input must stay live even while ServoControl waits for an in-flight frame.
+        rclcpp::executors::MultiThreadedExecutor executor(rclcpp::ExecutorOptions(), 3);
         executor.add_node(node);
         executor.spin();
     } catch (const std::exception& e) {

@@ -39,7 +39,7 @@ private:
     int brk_active_level_;
     int response_timeout_ms_;
     uint16_t min_motor_rpm_;  // 정지 기준 및 반전 시 속도 (모터축 RPM)
-    uint16_t turn_min_rpm_{}; // 회전 중 안쪽 정지 구간 보정값 (0이면 비활성)
+    uint16_t turn_min_rpm_{}; // 전후진 회전 시 안쪽 모터 최소 RPM (0이면 비활성)
     int max_motor_rpm_;       // 모터 최대 RPM (감속 전)
     int stop_confirm_ms_;     // Minimum zero-input duration; normal brake also waits for the command ramp.
     int cmd_timeout_ms_;      // cmd_vel watchdog 타임아웃 [ms]
@@ -53,7 +53,10 @@ private:
 
     // --- 시리얼 포트 ---
     RS485Serial serial_;
-    std::mutex serial_mutex_;
+    // One owner for the command state and serial bus. A disable can be signalled
+    // while another callback is waiting for a response, without concurrent I/O.
+    std::mutex bus_mutex_;
+    std::atomic<bool> disable_pending_{false};
 
     // --- 상태 ---
     WheelSpeeds target_speeds_{};  // m/s, protected by state_mutex_.
@@ -77,6 +80,7 @@ private:
 
     size_t alarm_index_{0}, feedback_index_{0}, diagnostic_index_{0};
     std::array<float, 4> pending_feedback_{};
+    bool feedback_round_failed_{false};
     // 모터 알람(과전류/과온도 등) 발생 시 급브레이크 유지 — 치명적 고장으로 간주하여
     // SW로 자동 해제하지 않음 (재부팅/점검 전까지 래치)
     std::atomic<bool> motor_alarm_active_{false};
@@ -105,7 +109,10 @@ private:
     Motion motion_{};
     SteadyTime profile_time_{};
     std::array<SteadyTime, 4> last_write_time_{};
-    SteadyTime last_request_{}, last_speed_batch_{};
+    SteadyTime last_request_{}, last_completed_{}, last_speed_batch_{};
+    SteadyTime next_command_{}, next_diagnostic_{};
+    bool wrote_commands_{false}, previous_stop_{true};
+    unsigned polls_since_write_{}, rpm_since_write_{};
     SteadyTime zero_command_since_{};  // Protected by state_mutex_.
     // Each RPM reply refreshes only its own drive; direction changes cannot defer reads.
     static constexpr int FEEDBACK_TIMEOUT_MS = 1500;
@@ -116,9 +123,8 @@ private:
     uint64_t transactions_{0}, transaction_failures_{0};
 
     // --- ROS 인터페이스 ---
-    rclcpp::CallbackGroup::SharedPtr input_group_;
+    rclcpp::CallbackGroup::SharedPtr input_group_, servo_group_;
     rclcpp::TimerBase::SharedPtr cmd_timer_;
-    rclcpp::TimerBase::SharedPtr diagnostic_timer_;
     rclcpp::TimerBase::SharedPtr health_timer_;
     rclcpp::Subscription<geometry_msgs::msg::Twist>::SharedPtr sub_cmd_vel_;
     rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr sub_gpio_permit_;
@@ -142,10 +148,16 @@ private:
     bool init_motor(size_t wheel);
     void cmd_vel_callback(const geometry_msgs::msg::Twist::SharedPtr msg);
     bool gpio_permits_motion(SteadyTime now) const;  // Caller holds state_mutex_.
-    // Bus batch then 20ms idle; SPEED before DIR, unchanged values refreshed after 500ms.
+    bool drive_blocked();  // Caller holds state_mutex_.
+    // Check inputs between polls. Only a command batch or one read owns a tick.
     void bus_tick();
     void send_commands();
     bool brake_for_latest_stop();
+    enum class Poll { None, Rpm, Alarm, Diagnostic };
+    Poll select_poll(SteadyTime now) const;
+    bool check_feedback_deadlines(SteadyTime now);
+    size_t next_feedback_wheel() const;
+    void poll_alarm();
     // 피드백 읽기 루프: 읽기 실패 시 직전 값 유지 및 실패 카운터 증가
     void publish_feedback();
     // One voltage/temperature read per callback; each drive/field once per ~5 seconds.
@@ -158,8 +170,10 @@ private:
 
     // Setup, ServoControl and fault/shutdown stops always use the fixed interval.
     static constexpr int FIXED_REQUEST_INTERVAL_MS = 12;
-    static constexpr int MOTOR_RECOVERY_MS = 40;
+    static constexpr int FRAME_GAP_MS = 4;
     int request_interval_ms() const;
+    int motor_recovery_ms() const;
+    SteadyTime request_ready_at(size_t wheel, int interval_ms) const;
     bool write_direction(size_t wheel, uint16_t direction, int interval_ms);
     bool transact(uint8_t addr, uint16_t reg, uint16_t& val, bool write, int interval_ms);
 

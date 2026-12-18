@@ -44,11 +44,18 @@ public:
         m.swb_up_is_low = declare_parameter<bool>("swb_up_is_low", m.swb_up_is_low);
         m.swa_up_is_low = declare_parameter<bool>("swa_up_is_low", m.swa_up_is_low);
         m.deadzone = declare_parameter<double>("deadzone", m.deadzone);
+        m.endpoint_margin = declare_parameter<double>("endpoint_margin", m.endpoint_margin);
+        m.min_linear = declare_parameter<double>("min_linear_mps", m.min_linear);
         m.max_linear = declare_parameter<double>("max_linear_mps", m.max_linear);
+        m.min_angular = declare_parameter<double>("min_angular_radps", m.min_angular);
         m.max_angular = declare_parameter<double>("max_angular_radps", m.max_angular);
+        const auto valid_limits = [](double low, double high) {
+            return low >= 0 && low <= high && high > 0 && std::isfinite(high);
+        };
         if (m.low < 0 || m.low >= m.center || m.center >= m.high || m.high > 2047 ||
-            !(m.deadzone >= 0 && m.deadzone < 1) || !(m.max_linear > 0) || !(m.max_angular > 0) ||
-            !std::isfinite(m.max_linear) || !std::isfinite(m.max_angular))
+            !(m.endpoint_margin >= 0 && m.endpoint_margin < 0.5) ||
+            !(m.deadzone >= 0 && m.deadzone < 1 - m.endpoint_margin) ||
+            !valid_limits(m.min_linear, m.max_linear) || !valid_limits(m.min_angular, m.max_angular))
             throw std::invalid_argument("Invalid SBUS calibration or speed limits");
         raw_ = create_publisher<std_msgs::msg::UInt16MultiArray>("joy/channels", 1);
         const auto state_qos = rclcpp::QoS(1).reliable().transient_local();
